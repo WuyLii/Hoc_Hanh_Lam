@@ -20,18 +20,118 @@ import { handleTutorAgent, handleTutorAgentStream } from '../src/server/tutorAge
 const app = express();
 app.use(express.json({ limit: '50mb' }));
 
+const ALLOWED_USER_FIELDS = new Set([
+  'user_id',
+  'ten',
+  'avatar',
+  'ngon_ngu_hoc',
+  'cap_do',
+  'muc_tieu',
+  'ngay_tham_gia',
+  'daily_target_minutes',
+  'streak',
+  'last_active_date',
+  'total_points',
+  'email',
+]);
+
+const ALLOWED_STORE_FIELDS = [
+  'reviewSessions',
+  'mockTests',
+  'listeningExercises',
+  'progressLogs',
+  'journalEntries',
+  'notifications',
+  'chatHistory',
+  'currentUser',
+  'currentLanguage',
+  'sheetsConfig',
+] as const;
+
+function sanitizeUserProfile(raw: any): any {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const clean: Record<string, any> = {};
+  for (const key of Object.keys(raw)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype' || key === 'pin_hash') {
+      continue;
+    }
+    if (ALLOWED_USER_FIELDS.has(key)) {
+      clean[key] = raw[key];
+    }
+  }
+  return clean;
+}
+
+const createRateLimiter = (maxRequests: number, windowMs: number) => {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.method === 'GET' && req.path === '/keys-status') {
+      return next();
+    }
+    const now = Date.now();
+    const ip = String(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || 'unknown').split(',')[0].trim();
+    const entry = buckets.get(ip);
+    if (!entry || now > entry.resetAt) {
+      if (buckets.size > 1000) {
+        for (const [k, v] of buckets.entries()) {
+          if (now > v.resetAt) buckets.delete(k);
+        }
+      }
+      buckets.set(ip, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > maxRequests) {
+      const retrySec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      return res.status(429).json({
+        error: `Bạn đang gửi quá nhiều yêu cầu. Vui lòng thử lại sau ${retrySec} giây.`,
+      });
+    }
+    next();
+  };
+};
+
 app.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-client-id, x-gemini-api-key, x-gemini-api-key-2, x-gemini-key, x-gemini-key-1, x-gemini-key-2');
+  // Baseline security headers (avoid X-Frame-Options so embedded preview works cleanly)
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+  // Strict same-origin / host-matched CORS instead of wildcard '*'
+  const origin = req.headers.origin;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (origin) {
+    try {
+      const originUrl = new URL(origin);
+      const isSameHost = Boolean(host) && originUrl.host === host;
+      const isLocalDev = originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1';
+      if (isSameHost || isLocalDev) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-client-id, x-gemini-api-key, x-gemini-api-key-2, x-gemini-key, x-gemini-key-1, x-gemini-key-2');
+      } else if (req.method === 'OPTIONS') {
+        return res.status(403).json({ error: 'Origin not allowed' });
+      }
+    } catch {
+      if (req.method === 'OPTIONS') {
+        return res.status(403).json({ error: 'Invalid origin' });
+      }
+    }
+  }
+
   if (req.method === 'OPTIONS') {
-    return res.status(200).end();
+    return res.status(204).end();
   }
   if (!req.url.startsWith('/api') && req.url.startsWith('/')) {
     req.url = '/api' + req.url;
   }
   next();
 });
+
+app.use('/api/gemini', createRateLimiter(60, 60_000));
+app.use('/api/sheets/fetch-public', createRateLimiter(20, 60_000));
 
 // In-memory store for Vercel serverless instance with initial seed data
 let memoryStore: Record<string, any> = {
@@ -78,24 +178,36 @@ app.get('/api/sync/status', (req, res) => {
 });
 
 app.get('/api/sync/store', (req, res) => {
+  const safeStore = {
+    ...memoryStore,
+    currentUser: memoryStore.currentUser ? sanitizeUserProfile(memoryStore.currentUser) : memoryStore.currentUser,
+  };
   res.json({
     success: true,
-    store: memoryStore,
+    store: safeStore,
     lastUpdated: memoryStore.lastUpdated || null,
   });
 });
 
 app.post('/api/sync/store', (req, res) => {
   try {
-    const { store } = req.body;
-    if (store && typeof store === 'object') {
-      Object.keys(store).forEach((key) => {
-        if (store[key] !== undefined && store[key] !== null) {
-          memoryStore[key] = store[key];
+    const { store } = req.body || {};
+    if (store && typeof store === 'object' && !Array.isArray(store)) {
+      memoryStore.isCleared = false;
+      if (Array.isArray(store.vocabulary)) {
+        memoryStore.vocabulary = cleanDeduplicateVocab(store.vocabulary);
+      }
+      if (Array.isArray(store.grammar)) {
+        memoryStore.grammar = cleanDeduplicateGrammar(store.grammar);
+      }
+      if (Array.isArray(store.decks)) {
+        memoryStore.decks = store.decks;
+      }
+      for (const field of ALLOWED_STORE_FIELDS) {
+        if (store[field] !== undefined && store[field] !== null) {
+          memoryStore[field] = field === 'currentUser' ? sanitizeUserProfile(store[field]) : store[field];
         }
-      });
-      if (memoryStore.vocabulary) memoryStore.vocabulary = cleanDeduplicateVocab(memoryStore.vocabulary);
-      if (memoryStore.grammar) memoryStore.grammar = cleanDeduplicateGrammar(memoryStore.grammar);
+      }
       memoryStore.lastUpdated = new Date().toISOString();
     }
     res.json({
@@ -205,8 +317,8 @@ app.post('/api/sync/reset-all-retention', (req, res) => {
 // 2. Google Sheets Fetch Public
 app.post('/api/sheets/fetch-public', async (req, res) => {
   try {
-    const { urlOrId } = req.body;
-    if (!urlOrId) {
+    const { urlOrId } = req.body || {};
+    if (!urlOrId || typeof urlOrId !== 'string') {
       return res.status(400).json({ error: 'Vui lòng cung cấp URL hoặc ID Google Sheets' });
     }
     const resData = await fetchPublicSpreadsheet(urlOrId);
@@ -228,9 +340,13 @@ app.post('/api/sheets/fetch-public', async (req, res) => {
 
     res.json(resData);
   } catch (error: any) {
+    const msg = error?.message || '';
+    if (msg.includes('không hợp lệ')) {
+      return res.status(400).json({ error: msg });
+    }
     console.error('Error in Vercel /api/sheets/fetch-public:', error);
     res.status(500).json({
-      error: error?.message || 'Không thể đọc tệp Google Sheets.',
+      error: msg || 'Không thể đọc tệp Google Sheets.',
     });
   }
 });
@@ -657,7 +773,8 @@ app.delete('/api/decks/:id', (req, res) => {
 // User Profile REST Endpoint
 app.put('/api/user', (req, res) => {
   try {
-    memoryStore.currentUser = { ...(memoryStore.currentUser || {}), ...(req.body || {}) };
+    const safeUpdates = sanitizeUserProfile(req.body || {});
+    memoryStore.currentUser = sanitizeUserProfile({ ...(memoryStore.currentUser || {}), ...safeUpdates });
     memoryStore.lastUpdated = new Date().toISOString();
     res.json({ success: true, user: memoryStore.currentUser });
   } catch (e: any) {

@@ -83,11 +83,33 @@ export function normalizeKey(header: string): string {
   return h.replace(/[^a-z0-9_]/g, '_');
 }
 
+const SPREADSHEET_ID_PATTERN = /^[a-zA-Z0-9_-]{10,128}$/;
+
 export function extractSpreadsheetId(urlOrId: string): string {
-  if (!urlOrId) return '';
-  const match = urlOrId.trim().match(/\/d\/([a-zA-Z0-9-_]+)/);
-  if (match && match[1]) return match[1];
-  return urlOrId.trim();
+  if (!urlOrId || typeof urlOrId !== 'string') return '';
+  const trimmed = urlOrId.trim();
+  if (!trimmed) return '';
+
+  // Allow direct Google Spreadsheet IDs only if strictly alphanumeric / underscore / hyphen
+  if (SPREADSHEET_ID_PATTERN.test(trimmed)) {
+    return trimmed;
+  }
+
+  // Otherwise require a valid HTTPS docs.google.com spreadsheet URL
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'docs.google.com') {
+      return '';
+    }
+    const match = parsed.pathname.match(/^\/spreadsheets\/d\/([a-zA-Z0-9_-]{10,128})(?:\/|$)/);
+    if (match && match[1] && SPREADSHEET_ID_PATTERN.test(match[1])) {
+      return match[1];
+    }
+  } catch {
+    return '';
+  }
+
+  return '';
 }
 
 export async function fetchPublicSpreadsheet(urlOrId: string) {
@@ -95,6 +117,7 @@ export async function fetchPublicSpreadsheet(urlOrId: string) {
   if (!id) {
     throw new Error('Đường dẫn hoặc ID Google Sheets không hợp lệ');
   }
+  const safeId = encodeURIComponent(id);
 
   const resultData: {
     vocabulary: any[];
@@ -120,12 +143,13 @@ export async function fetchPublicSpreadsheet(urlOrId: string) {
   let fetchedAny = false;
 
   for (const sheetConfig of sheetsToTry) {
-    const csvUrl = `https://docs.google.com/spreadsheets/d/${id}/export?format=csv&${sheetConfig.param}`;
+    const csvUrl = `https://docs.google.com/spreadsheets/d/${safeId}/export?format=csv&${sheetConfig.param}`;
     try {
       const resp = await fetch(csvUrl, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         },
+        signal: AbortSignal.timeout(10000),
       });
 
       if (resp.ok) {
@@ -198,9 +222,9 @@ export async function fetchPublicSpreadsheet(urlOrId: string) {
 
   if (!fetchedAny && resultData.vocabulary.length === 0 && resultData.grammar.length === 0) {
     // Try gviz endpoint as secondary fallback
-    const gvizUrl = `https://docs.google.com/spreadsheets/d/${id}/gviz/tq?tqx=out:csv`;
+    const gvizUrl = `https://docs.google.com/spreadsheets/d/${safeId}/gviz/tq?tqx=out:csv`;
     try {
-      const resp = await fetch(gvizUrl);
+      const resp = await fetch(gvizUrl, { signal: AbortSignal.timeout(10000) });
       if (resp.ok) {
         const text = await resp.text();
         if (text && !text.toLowerCase().includes('<!doctype html>')) {

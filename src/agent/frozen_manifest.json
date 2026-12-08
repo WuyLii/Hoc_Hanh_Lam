@@ -25,7 +25,7 @@
   "src/services/srsEngine.ts": "c2574c0becfd3b20fb908648bc19beff0ca060a2472dc1527d285e49e97ae94e",
   "src/utils/lessonFilter.ts": "ef7de98615c8c4710fc482e3b45e2233021496fc0ce5ca930600aa3edf6cc39c",
   "src/services/supabaseService.ts": "402ee1cc5fe43081367a18ab663cc3213aaebad1ff19ad306bf5af9a5befd92f",
-  "src/server/sheetsHelper.ts": "2f627fc84510095d210b393b73b0af9c56125900c5e964a994a92f23a853c3d0",
+  "src/server/sheetsHelper.ts": "d61c0651afaaee8684ada036734587dfc5962442d143f4c309d840e87cb8b564",
   "src/components/GeminiDualKeySettings.tsx": "50fd8649545abe6b9846d686475d0ef98df1abaf955ae4b9fbb3e7af0aac7fab",
-  "src/server/geminiHandlers.ts": "f47de264403df0e988a4c79be90b1cb0bdccb92f1999e20c00c66298e34ce43c"
+  "src/server/geminiHandlers.ts": "5768bb5bc1ad2ff1bfaf0eed68b57bf5e025f39e2013d18f3f628a66c66b48c2"
 }

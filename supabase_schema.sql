@@ -321,7 +321,7 @@ CREATE POLICY "vocabulary_select_policy" ON public.vocabulary
 
 DROP POLICY IF EXISTS "vocabulary_insert_policy" ON public.vocabulary;
 CREATE POLICY "vocabulary_insert_policy" ON public.vocabulary
-    FOR INSERT WITH CHECK (auth.uid()::text = user_id OR auth.uid() IS NOT NULL);
+    FOR INSERT WITH CHECK (auth.uid()::text = user_id);
 
 DROP POLICY IF EXISTS "vocabulary_update_policy" ON public.vocabulary;
 CREATE POLICY "vocabulary_update_policy" ON public.vocabulary
@@ -340,7 +340,7 @@ CREATE POLICY "decks_select_policy" ON public.decks
 
 DROP POLICY IF EXISTS "decks_insert_policy" ON public.decks;
 CREATE POLICY "decks_insert_policy" ON public.decks
-    FOR INSERT WITH CHECK (auth.uid()::text = user_id OR auth.uid() IS NOT NULL);
+    FOR INSERT WITH CHECK (auth.uid()::text = user_id);
 
 DROP POLICY IF EXISTS "decks_update_policy" ON public.decks;
 CREATE POLICY "decks_update_policy" ON public.decks
@@ -359,7 +359,7 @@ CREATE POLICY "grammar_select_policy" ON public.grammar
 
 DROP POLICY IF EXISTS "grammar_insert_policy" ON public.grammar;
 CREATE POLICY "grammar_insert_policy" ON public.grammar
-    FOR INSERT WITH CHECK (auth.uid()::text = user_id OR auth.uid() IS NOT NULL);
+    FOR INSERT WITH CHECK (auth.uid()::text = user_id);
 
 DROP POLICY IF EXISTS "grammar_update_policy" ON public.grammar;
 CREATE POLICY "grammar_update_policy" ON public.grammar
@@ -398,12 +398,12 @@ CREATE POLICY "journal_all_policy" ON public.journal_entries
     FOR ALL USING (auth.uid()::text = user_id)
     WITH CHECK (auth.uid()::text = user_id);
 
--- 2.9. chat_conversations (Lịch sử AI Chat)
+-- 2.9. chat_conversations (Lịch sử AI Chat - Riêng tư tuyệt đối theo auth.uid())
 ALTER TABLE IF EXISTS public.chat_conversations ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "chat_all_policy" ON public.chat_conversations;
 CREATE POLICY "chat_all_policy" ON public.chat_conversations
-    FOR ALL USING (auth.uid()::text = user_id OR user_id = 'shared' OR user_id = 'user_1' OR user_id IS NULL OR user_id = '')
-    WITH CHECK (auth.uid()::text = user_id OR user_id = 'shared' OR user_id = 'user_1' OR auth.uid() IS NOT NULL);
+    FOR ALL USING (auth.uid()::text = user_id)
+    WITH CHECK (auth.uid()::text = user_id);
 
 -- 2.10. notifications (Thông báo cá nhân - Hoàn toàn riêng tư theo auth.uid())
 ALTER TABLE IF EXISTS public.notifications ENABLE ROW LEVEL SECURITY;
@@ -412,11 +412,11 @@ CREATE POLICY "notifications_all_policy" ON public.notifications
     FOR ALL USING (auth.uid()::text = user_id)
     WITH CHECK (auth.uid()::text = user_id);
 
--- 2.11. dictionary_history (Lịch sử tra từ điển)
+-- 2.11. dictionary_history (Lịch sử tra từ điển - Riêng tư tuyệt đối theo auth.uid())
 ALTER TABLE IF EXISTS public.dictionary_history ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "dictionary_history_all_policy" ON public.dictionary_history;
 CREATE POLICY "dictionary_history_all_policy" ON public.dictionary_history
-    FOR ALL USING (auth.uid()::text = user_id OR user_id = 'shared' OR user_id = 'user_1' OR user_id IS NULL OR user_id = '')
-    WITH CHECK (auth.uid()::text = user_id OR user_id = 'shared' OR user_id = 'user_1' OR auth.uid() IS NOT NULL);
+    FOR ALL USING (auth.uid()::text = user_id)
+    WITH CHECK (auth.uid()::text = user_id);
 
 -- HOÀN TẤT SCHEMA VÀ THIẾT LẬP BẢO MẬT RLS CHUẨN XÁC!

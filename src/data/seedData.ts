@@ -28,7 +28,6 @@ export const INITIAL_USERS: UserProfile[] = [
       ko: 'Học tiếng Hàn hiệu quả',
       zh: 'Học tiếng Trung thực chiến',
     },
-    pin_hash: '1234',
     ngay_tham_gia: new Date().toISOString().split('T')[0],
     daily_target_minutes: 20,
     streak: 0,

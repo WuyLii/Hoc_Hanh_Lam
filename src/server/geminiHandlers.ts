@@ -37,8 +37,8 @@ const keyStats: KeyExecutionStats = {
 let globalKeyRotationCounter = 0;
 
 export function maskApiKey(key: string): string {
-  if (!key || key.length < 8) return '****';
-  return `${key.substring(0, 6)}...${key.substring(key.length - 4)}`;
+  if (!key || key.length < 8) return '••••••••';
+  return `••••••••${key.substring(key.length - 4)}`;
 }
 
 /**

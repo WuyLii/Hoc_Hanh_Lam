@@ -51,6 +51,35 @@ interface CloudStore {
   lastUpdated?: string;
 }
 
+const ALLOWED_USER_FIELDS = new Set([
+  'user_id',
+  'ten',
+  'avatar',
+  'ngon_ngu_hoc',
+  'cap_do',
+  'muc_tieu',
+  'ngay_tham_gia',
+  'daily_target_minutes',
+  'streak',
+  'last_active_date',
+  'total_points',
+  'email',
+]);
+
+function sanitizeUserProfile(raw: any): any {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const clean: Record<string, any> = {};
+  for (const key of Object.keys(raw)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype' || key === 'pin_hash') {
+      continue;
+    }
+    if (ALLOWED_USER_FIELDS.has(key)) {
+      clean[key] = raw[key];
+    }
+  }
+  return clean;
+}
+
 function loadMemoryStore(): CloudStore & { isCleared?: boolean } {
   let loaded: any = null;
   const targetFile = fs.existsSync(STORE_FILE)
@@ -71,6 +100,24 @@ function loadMemoryStore(): CloudStore & { isCleared?: boolean } {
   const initialVocab = Array.isArray(INITIAL_VOCABULARY) ? cleanDeduplicateVocab(INITIAL_VOCABULARY) : [];
   const initialGrammar = Array.isArray(INITIAL_GRAMMAR) ? cleanDeduplicateGrammar(INITIAL_GRAMMAR) : [];
 
+  const defaultUser = {
+    user_id: 'user_1',
+    ten: 'Lê Quốc Huy',
+    avatar: '🎓',
+    ngon_ngu_hoc: 'en',
+    cap_do: {
+      en: 'A1 - Sơ cấp',
+      ko: 'TOPIK 1 (Sơ cấp 1)',
+      zh: 'HSK 1',
+    },
+    muc_tieu: {
+      en: 'Học từ vựng và kết nối Google Sheets',
+      ko: 'Học tiếng Hàn hiệu quả',
+      zh: 'Học tiếng Trung thực chiến',
+    },
+    total_points: 894,
+  };
+
   const store: CloudStore & { isCleared?: boolean } = {
     vocabulary: (loaded && Array.isArray(loaded.vocabulary) && loaded.vocabulary.length > 0)
       ? cleanDeduplicateVocab(loaded.vocabulary).map((w: any) => ({ ...w, retention_level: w.retention_level || 'chua_danh_gia' }))
@@ -86,24 +133,7 @@ function loadMemoryStore(): CloudStore & { isCleared?: boolean } {
     journalEntries: (loaded && Array.isArray(loaded.journalEntries)) ? loaded.journalEntries : [],
     notifications: (loaded && Array.isArray(loaded.notifications)) ? loaded.notifications : [],
     chatHistory: (loaded && Array.isArray(loaded.chatHistory)) ? loaded.chatHistory : [],
-    currentUser: loaded?.currentUser || {
-      user_id: 'user_1',
-      ten: 'Lê Quốc Huy',
-      avatar: '🎓',
-      ngon_ngu_hoc: 'en',
-      cap_do: {
-        en: 'A1 - Sơ cấp',
-        ko: 'TOPIK 1 (Sơ cấp 1)',
-        zh: 'HSK 1',
-      },
-      muc_tieu: {
-        en: 'Học từ vựng và kết nối Google Sheets',
-        ko: 'Học tiếng Hàn hiệu quả',
-        zh: 'Học tiếng Trung thực chiến',
-      },
-      pin_hash: '1234',
-      total_points: 894,
-    },
+    currentUser: loaded?.currentUser ? sanitizeUserProfile(loaded.currentUser) : defaultUser,
     currentLanguage: loaded?.currentLanguage || 'ko',
     sheetsConfig: loaded?.sheetsConfig || {
       scriptUrl: '',
@@ -175,6 +205,48 @@ async function startServer() {
 
   app.use(express.json({ limit: '100mb' }));
   app.use(express.urlencoded({ limit: '100mb', extended: true }));
+
+  // Baseline security headers (avoid X-Frame-Options so embedded preview works cleanly)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  // Lightweight per-IP rate limiter for AI and external fetch routes to protect free-tier quota
+  const createRateLimiter = (maxRequests: number, windowMs: number) => {
+    const buckets = new Map<string, { count: number; resetAt: number }>();
+    return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (req.method === 'GET' && req.path === '/keys-status') {
+        return next();
+      }
+      const now = Date.now();
+      const ip = String(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || 'unknown').split(',')[0].trim();
+      const entry = buckets.get(ip);
+      if (!entry || now > entry.resetAt) {
+        if (buckets.size > 1000) {
+          for (const [k, v] of buckets.entries()) {
+            if (now > v.resetAt) buckets.delete(k);
+          }
+        }
+        buckets.set(ip, { count: 1, resetAt: now + windowMs });
+        return next();
+      }
+      entry.count += 1;
+      if (entry.count > maxRequests) {
+        const retrySec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retrySec));
+        return res.status(429).json({
+          error: `Bạn đang gửi quá nhiều yêu cầu. Vui lòng thử lại sau ${retrySec} giây.`,
+        });
+      }
+      next();
+    };
+  };
+
+  app.use('/api/gemini', createRateLimiter(60, 60_000));
+  app.use('/api/sheets/fetch-public', createRateLimiter(20, 60_000));
 
   // Nén Gzip siêu tốc cho JSON lớn (như /api/sync/store) giúp giảm 4-6x dung lượng truyền tải qua mạng
   app.use((req, res, next) => {
@@ -365,15 +437,19 @@ async function startServer() {
   app.post('/api/sheets/fetch-public', async (req, res) => {
     try {
       const { urlOrId } = req.body;
-      if (!urlOrId) {
+      if (!urlOrId || typeof urlOrId !== 'string') {
         return res.status(400).json({ error: 'Vui lòng cung cấp URL hoặc ID Google Sheets' });
       }
       const resData = await fetchPublicSpreadsheet(urlOrId);
       res.json(resData);
     } catch (error: any) {
+      const msg = error?.message || '';
+      if (msg.includes('không hợp lệ')) {
+        return res.status(400).json({ error: msg });
+      }
       console.error('Error in /api/sheets/fetch-public:', error);
       res.status(500).json({
-        error: error?.message || 'Không thể đọc tệp Google Sheets. Vui lòng đảm bảo tệp ở chế độ "Bất kỳ ai có đường liên kết đều có thể xem".',
+        error: msg || 'Không thể đọc tệp Google Sheets. Vui lòng đảm bảo tệp ở chế độ "Bất kỳ ai có đường liên kết đều có thể xem".',
       });
     }
   });
@@ -497,9 +573,13 @@ async function startServer() {
   });
 
   app.get('/api/sync/store', (req, res) => {
+    const safeStore = {
+      ...memoryStore,
+      currentUser: memoryStore.currentUser ? sanitizeUserProfile(memoryStore.currentUser) : memoryStore.currentUser,
+    };
     res.json({
       success: true,
-      store: memoryStore,
+      store: safeStore,
       lastUpdated: memoryStore.lastUpdated || null,
     });
   });
@@ -579,7 +659,7 @@ async function startServer() {
         ];
         fields.forEach((k) => {
           if (store[k] !== undefined && store[k] !== null) {
-            (memoryStore as any)[k] = store[k];
+            (memoryStore as any)[k] = k === 'currentUser' ? sanitizeUserProfile(store[k]) : store[k];
           }
         });
 
@@ -987,12 +1067,12 @@ async function startServer() {
   // 11.6. User Profile REST API (Points, Streak, Level sync across devices)
   app.put('/api/user', (req, res) => {
     try {
-      const userUpdates = req.body || {};
+      const userUpdates = sanitizeUserProfile(req.body || {});
       const senderId = (req.headers['x-client-id'] || req.body?.senderId) as string | undefined;
-      memoryStore.currentUser = {
+      memoryStore.currentUser = sanitizeUserProfile({
         ...(memoryStore.currentUser || {}),
         ...userUpdates,
-      };
+      });
       memoryStore.lastUpdated = new Date().toISOString();
       saveMemoryStore();
       broadcastSync({ type: 'USER_UPDATED', user: memoryStore.currentUser, lastUpdated: memoryStore.lastUpdated, senderId });
@@ -1072,8 +1152,12 @@ CREATE INDEX IF NOT EXISTS idx_grammar_lang ON grammar(ngon_ngu);
       // Vocab inserts
       vocab.forEach((v) => {
         const escapeSql = (str: any) => (str ? `'${String(str).replace(/'/g, "''")}'` : 'NULL');
+        const safeInt = (val: any) => {
+          const n = Number(val);
+          return Number.isFinite(n) ? Math.trunc(n) : 0;
+        };
         sql += `INSERT INTO vocabulary (word_id, tu, nghia, phien_am, loai_tu, vi_du, vi_du_dich, nghia_tieng_han, nghia_tieng_anh, ngon_ngu, chu_de, cap_do, srs_box, times_reviewed, times_correct)
-VALUES (${escapeSql(v.word_id)}, ${escapeSql(v.tu)}, ${escapeSql(v.nghia)}, ${escapeSql(v.phien_am)}, ${escapeSql(v.loai_tu)}, ${escapeSql(v.vi_du)}, ${escapeSql(v.vi_du_dich)}, ${escapeSql(v.nghia_tieng_han)}, ${escapeSql(v.nghia_tieng_anh)}, ${escapeSql(v.ngon_ngu)}, ${escapeSql(v.chu_de)}, ${escapeSql(v.cap_do)}, ${v.srs_box || 0}, ${v.times_reviewed || 0}, ${v.times_correct || 0})
+VALUES (${escapeSql(v.word_id)}, ${escapeSql(v.tu)}, ${escapeSql(v.nghia)}, ${escapeSql(v.phien_am)}, ${escapeSql(v.loai_tu)}, ${escapeSql(v.vi_du)}, ${escapeSql(v.vi_du_dich)}, ${escapeSql(v.nghia_tieng_han)}, ${escapeSql(v.nghia_tieng_anh)}, ${escapeSql(v.ngon_ngu)}, ${escapeSql(v.chu_de)}, ${escapeSql(v.cap_do)}, ${safeInt(v.srs_box)}, ${safeInt(v.times_reviewed)}, ${safeInt(v.times_correct)})
 ON CONFLICT (word_id) DO UPDATE SET tu = EXCLUDED.tu, nghia = EXCLUDED.nghia, nghia_tieng_han = EXCLUDED.nghia_tieng_han, nghia_tieng_anh = EXCLUDED.nghia_tieng_anh;\n`;
       });
 
