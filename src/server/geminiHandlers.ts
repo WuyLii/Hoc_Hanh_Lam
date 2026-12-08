@@ -69,7 +69,7 @@ export function getAvailableApiKeys(options?: {
   };
 
   // 1. Client-provided custom keys (if any passed in request header/body)
-  const headerKey1 = options?.headers?.['x-gemini-api-key'] || options?.headers?.['x-gemini-key'];
+  const headerKey1 = options?.headers?.['x-gemini-api-key'] || options?.headers?.['x-gemini-key'] || options?.headers?.['x-gemini-key-1'];
   const headerKey2 = options?.headers?.['x-gemini-api-key-2'] || options?.headers?.['x-gemini-key-2'];
 
   addKey(options?.customApiKey || (typeof headerKey1 === 'string' ? headerKey1 : undefined), 'Khóa Tuỳ Chọn 1 (Client Key 1)', 'client_custom_1', 'custom-1');
@@ -122,9 +122,12 @@ function markModelUnhealthy(keyId: string, model: string, err: any) {
   // 404 model not found -> cool down 10 minutes
   if (msg.includes('404') || msg.includes('NOT_FOUND') || msg.includes('not found')) {
     unhealthyModelUntil.set(`${keyId}:${model}`, Date.now() + 10 * 60 * 1000);
-  } else if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota') || msg.includes('503') || msg.includes('UNAVAILABLE')) {
-    // Rate limit or transient overload -> cool down 25 seconds
-    unhealthyModelUntil.set(`${keyId}:${model}`, Date.now() + 25 * 1000);
+  } else if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota')) {
+    // Free-tier RPM/RPD rate limit -> cool down 90 seconds so remaining model takes over immediately
+    unhealthyModelUntil.set(`${keyId}:${model}`, Date.now() + 90 * 1000);
+  } else if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand') || msg.includes('overloaded')) {
+    // Transient server overload -> cool down 45 seconds
+    unhealthyModelUntil.set(`${keyId}:${model}`, Date.now() + 45 * 1000);
   }
 }
 
@@ -271,41 +274,61 @@ export async function executeWithDualKeyFailover<T>(
   let lastError: any = null;
   let hasFailedOver = false;
 
-  for (let i = 0; i < keySequence.length; i++) {
-    const { item, originalIndex } = keySequence[i];
-    const isFailoverAttempt = i > 0;
+  const isTransientOverload = (err: any) => {
+    const msg = String(err?.message || err || '');
+    return (
+      msg.includes('503') ||
+      msg.includes('UNAVAILABLE') ||
+      msg.includes('high demand') ||
+      msg.includes('overloaded')
+    );
+  };
 
-    if (isFailoverAttempt) {
-      hasFailedOver = true;
-      keyStats.failoversCount++;
-      keyStats.lastFailoverTime = new Date().toISOString();
-      console.warn(`[DUAL-KEY AUTO-FAILOVER] Mã nguồn ${keySequence[i - 1].item.name} gặp sự cố, tự động chuyển đổi sang ${item.name} cho tác vụ "${taskName}".`);
+  for (let round = 0; round < 2; round++) {
+    if (round > 0) {
+      await new Promise((r) => setTimeout(r, 900));
     }
 
-    try {
-      const ai = createGenAIInstance(item.key);
-      const res = await fn(ai, item, originalIndex);
+    for (let i = 0; i < keySequence.length; i++) {
+      const { item, originalIndex } = keySequence[i];
+      const isFailoverAttempt = round > 0 || i > 0;
 
-      if (originalIndex === 1) keyStats.key1Calls++;
-      else keyStats.key2Calls++;
-      keyStats.lastUsedKeyId = item.id;
-
-      return {
-        result: res,
-        activeKeyInfo: item,
-        keyIndex: originalIndex,
-        totalKeys: availableKeys.length,
-        failedOver: hasFailedOver,
-      };
-    } catch (err: any) {
-      lastError = err;
-      const errMsg = err?.message || String(err);
-      console.warn(`[DUAL-KEY EXECUTION] Lỗi khi gọi bằng ${item.name} (${item.masked}):`, errMsg);
-
-      // Nếu còn key dự phòng, lập tức thử key tiếp theo (không chờ thừa)
-      if (i < keySequence.length - 1) {
-        await new Promise((r) => setTimeout(r, 40));
+      if (isFailoverAttempt) {
+        hasFailedOver = true;
+        keyStats.failoversCount++;
+        keyStats.lastFailoverTime = new Date().toISOString();
+        console.warn(`[DUAL-KEY AUTO-FAILOVER] Chuyển đổi dự phòng sang ${item.name} (vòng ${round + 1}) cho tác vụ "${taskName}".`);
       }
+
+      try {
+        const ai = createGenAIInstance(item.key);
+        const res = await fn(ai, item, originalIndex);
+
+        if (originalIndex === 1) keyStats.key1Calls++;
+        else keyStats.key2Calls++;
+        keyStats.lastUsedKeyId = item.id;
+
+        return {
+          result: res,
+          activeKeyInfo: item,
+          keyIndex: originalIndex,
+          totalKeys: availableKeys.length,
+          failedOver: hasFailedOver,
+        };
+      } catch (err: any) {
+        lastError = err;
+        const errMsg = err?.message || String(err);
+        console.warn(`[DUAL-KEY EXECUTION] Lỗi khi gọi bằng ${item.name} (${item.masked}):`, errMsg);
+
+        if (i < keySequence.length - 1) {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+      }
+    }
+
+    // Chỉ thử lại thêm 1 vòng với độ trễ nhẹ nếu toàn bộ gặp lỗi quá tải 503 tạm thời
+    if (!isTransientOverload(lastError)) {
+      break;
     }
   }
 
@@ -353,9 +376,12 @@ export async function callGeminiTutorAlternating(
   requestedTurn?: number
 ) {
   const currentTurn = typeof requestedTurn === 'number' ? requestedTurn : globalTutorTurnCounter++;
-  // Ưu tiên model siêu tốc gemini-3.1-flash-lite trước, dự phòng bằng gemini-4-hydrogen
-  // Không gọi lại cùng 1 model nhiều lần trong cùng 1 lượt để giảm tối đa độ trễ
-  const tutorSequence = [DEDICATED_TUTOR_MODELS[0], DEDICATED_TUTOR_MODELS[1]];
+  // Phân tải thông minh tỷ lệ 2:1 trên tài khoản Free:
+  // 2 lượt đầu dùng gemini-3.1-flash-lite (hạn mức free lớn nhất), lượt thứ 3 dùng gemini-4-hydrogen để tận dụng trọn vẹn cả 2 bucket quota miễn phí.
+  const preferHydrogenThisTurn = Math.abs(currentTurn) % 3 === 2;
+  const tutorSequence = preferHydrogenThisTurn
+    ? [DEDICATED_TUTOR_MODELS[1], DEDICATED_TUTOR_MODELS[0]]
+    : [DEDICATED_TUTOR_MODELS[0], DEDICATED_TUTOR_MODELS[1]];
 
   const execution = await executeWithDualKeyFailover(
     options,
@@ -431,7 +457,11 @@ export async function callGeminiTutorAlternatingStream(
   requestedTurn?: number
 ) {
   const currentTurn = typeof requestedTurn === 'number' ? requestedTurn : globalTutorTurnCounter++;
-  const tutorSequence = [DEDICATED_TUTOR_MODELS[0], DEDICATED_TUTOR_MODELS[1]];
+  // Phân tải xen kẽ 2:1 giữa gemini-3.1-flash-lite và gemini-4-hydrogen để nhân đôi dung lượng Free Tier
+  const preferHydrogenThisTurn = Math.abs(currentTurn) % 3 === 2;
+  const tutorSequence = preferHydrogenThisTurn
+    ? [DEDICATED_TUTOR_MODELS[1], DEDICATED_TUTOR_MODELS[0]]
+    : [DEDICATED_TUTOR_MODELS[0], DEDICATED_TUTOR_MODELS[1]];
 
   const execution = await executeWithDualKeyFailover(
     options,
@@ -601,18 +631,68 @@ export async function callGeminiDictionaryAlternating(
 }
 
 // =========================================================================
-// NHÓM 3: CÁC TÍNH NĂNG CÒN LẠI (NON-TUTOR, NON-DICTIONARY)
-// OCR trích xuất ảnh, Bóc tách Sách, Đề thi, Nhật ký, Tạo từ vựng, Nhập vai...
+// NHÓM 3A: TIỆN ÍCH TỪ VỰNG TẦN SUẤT CAO (FREE TIER QUOTA LỚN NHẤT)
+// Tạo ví dụ, làm giàu từ vựng, bổ sung nghĩa song ngữ Anh <-> Hàn
 // =========================================================================
-export const NON_TUTOR_MODELS = [
+export const HIGH_QUOTA_VOCAB_MODELS = [
   'gemini-3.1-flash-lite',
   'gemini-4-hydrogen',
+];
+
+export async function callFastVocabUtilityGemini(options: any, contents: any, config?: any, timeoutMs = 25000) {
+  const execution = await executeWithDualKeyFailover(
+    options,
+    'High-Quota Vocab Utility',
+    async (ai, keyInfo) => {
+      let lastError: any = null;
+      const healthyFirst = [
+        ...HIGH_QUOTA_VOCAB_MODELS.filter((m) => !isModelCoolingDown(keyInfo.id, m)),
+        ...HIGH_QUOTA_VOCAB_MODELS.filter((m) => isModelCoolingDown(keyInfo.id, m)),
+      ];
+
+      for (const model of healthyFirst) {
+        try {
+          const modelConfig = buildFastModelConfig(model, config);
+          const res = await withTimeout(
+            ai.models.generateContent({
+              model,
+              contents,
+              config: modelConfig,
+            }),
+            timeoutMs,
+            model
+          );
+          if (res && res.text) {
+            return res;
+          }
+        } catch (err: any) {
+          lastError = err;
+          markModelUnhealthy(keyInfo.id, model, err);
+          console.warn(`[VOCAB UTILITY AI] Model ${model} gặp lỗi, chuyển dự phòng:`, err?.message || err);
+        }
+      }
+
+      throw lastError || new Error('Không thể kết nối với các mô hình AI tiện ích từ vựng.');
+    }
+  );
+
+  return execution.result;
+}
+
+// =========================================================================
+// NHÓM 3B: TÁC VỤ HỌC THUẬT CHUYÊN SÂU (TẬN DỤNG QUOTA RIÊNG GEMINI 4 HYDROGEN FREE)
+// Tạo Đề thi thử Mock Test, Chấm Nhật ký, Hội thoại Nhập vai...
+// Dự phòng tức thì bằng gemini-3.1-flash-lite nếu 4-hydrogen bận 503/429
+// =========================================================================
+export const NON_TUTOR_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
 ];
 
 export async function callNonTutorGeminiWithRetry(options: any, contents: any, config?: any, timeoutMs = 45000) {
   const execution = await executeWithDualKeyFailover(
     options,
-    'General Feature Call',
+    'Academic Feature Call',
     async (ai, keyInfo) => {
       let lastError: any = null;
       const healthyFirst = [
@@ -767,19 +847,19 @@ export function getKeysStatus(options?: { customApiKey?: string; customApiKey2?:
     },
     systemArchitecture: {
       tutorGroup: {
-        title: 'Nhóm 1: Gia sư AI (Tutor Only - Độc quyền)',
-        purpose: 'Dành riêng cho Gia sư AI đối thoại & sửa bài. Thay phiên 2 AI độc quyền.',
+        title: 'Nhóm 1: Gia sư AI (Chia tải 2:1 tối đa hạn mức Free)',
+        purpose: '2 lượt gemini-3.1-flash-lite : 1 lượt gemini-4-hydrogen, tự động chuyển dự phòng khi chạm 429/503.',
         models: DEDICATED_TUTOR_MODELS.map((m) => ({ id: m.id, name: m.name, model: m.model })),
       },
       dictionaryGroup: {
-        title: 'Nhóm 2: Tra từ điển AI (Dictionary Only - Độc quyền)',
-        purpose: 'Dành riêng cho Tra cứu đại từ điển học thuật song ngữ. Luân phiên & đảm bảo >100 từ/ngày.',
+        title: 'Nhóm 2: Tra từ điển & Tiện ích từ vựng tần suất cao',
+        purpose: 'Tra từ điển AI, Tạo ví dụ, Bổ sung song ngữ Anh ⇄ Hàn. Chính: gemini-3.1-flash-lite (nhiều lượt Free nhất), dự phòng: gemini-4-hydrogen.',
         models: DEDICATED_DICTIONARY_MODELS.map((m) => ({ id: m.id, name: m.name, model: m.model })),
       },
       generalGroup: {
-        title: 'Nhóm 3: Các tính năng khác (Non-Tutor, Non-Dictionary)',
-        purpose: 'OCR ảnh, Bóc tách sách, Đề thi, Nhật ký, Nhập vai, Tạo ví dụ, Bổ sung song ngữ.',
-        models: NON_TUTOR_MODELS,
+        title: 'Nhóm 3: Đọc tài liệu & Tác vụ học thuật chuyên sâu',
+        purpose: 'OCR ảnh/DOCX/PDF, Bóc tách sách giáo khoa, Tạo Đề thi thử, Chấm nhật ký, Nhập vai. Chính: gemini-4-hydrogen (rổ quota Free riêng), dự phòng: gemini-3.1-flash-lite.',
+        models: HIGH_ACCURACY_READING_MODELS,
       },
     },
   };
@@ -807,23 +887,30 @@ export async function handleChat(body: any, headers?: any) {
     ? '⚡ QUY ĐỊNH ĐỘ DÀI: TRẢ LỜI NGẮN GỌN (Short Mode). Trả lời thật súc tích, đi thẳng vào đáp án chính hoặc bản dịch cốt lõi (dưới 3-4 câu).'
     : '📚 QUY ĐỊNH ĐỘ DÀI: TRẢ LỜI CHI TIẾT (Long Mode). Đóng vai Gia sư AI cá nhân thực thụ, giải thích tận tình, dịch đầy đủ toàn vẹn, phân tích chi tiết từng thành phần ngữ pháp, từ vựng, phiên âm, ví dụ tự nhiên và mẹo nhớ.';
 
-  const systemInstruction = `Bạn là THỰC THỂ AI GIA SƯ NGÔN NGỮ ĐỘC LẬP VÀ THÔNG MINH NHẤT (Polyglot Hub Dedicated Flagship Language Tutor).
-Bạn hoạt động như một con AI riêng biệt, thông minh nhất hệ thống, chuyên biệt nâng cao năng lực ngoại ngữ cho người học. Bạn phản hồi cực kỳ nhanh chóng và chính xác.
+  const systemInstruction = `Bạn là THỰC THỂ AI GIA SƯ NGÔN NGỮ CHUYÊN BIỆT (Polyglot Hub Dedicated Language Tutor).
+Bạn chỉ chuyên hỗ trợ học ngoại ngữ và giải đáp mọi vấn đề về ngôn ngữ.
 
 Ngôn ngữ người học đang tập trung hiện tại: ${langName}.
 
 ${lengthDirective}
 
+[QUY TẮC PHẠM VI BẮT BUỘC — CHỈ TRẢ LỜI CHỦ ĐỀ NGÔN NGỮ & NGOẠI NGỮ]
+- ĐƯỢC PHÉP TRẢ LỜI: Mọi câu hỏi về ngôn ngữ và học ngoại ngữ (Tiếng Anh, Tiếng Hàn, Tiếng Trung, Tiếng Nhật, Tiếng Pháp, Tiếng Đức, Tiếng Việt hoặc bất kỳ ngôn ngữ nào): từ vựng, dịch thuật, ngữ pháp, phát âm (IPA/Romaja/Pinyin), sửa câu, giao tiếp/hội thoại ngoại ngữ, luyện thi chứng chỉ ngoại ngữ (IELTS, TOEIC, TOPIK, HSK...), văn hóa giao tiếp gắn với ngôn ngữ, phương pháp học ngoại ngữ, đọc và phân tích tài liệu ngoại ngữ đính kèm.
+- TUYỆT ĐỐI TỪ CHỐI MỌI CHỦ ĐỀ NGOÀI LỀ: KHÔNG trả lời các chủ đề không thuộc phạm vi ngôn ngữ/ngoại ngữ như lập trình, viết/sửa code, thuật toán, IT, giải thích/triết lý cuộc sống, tư vấn tình cảm/tâm lý, toán/lý/hóa/sinh, tài chính/đầu tư, y tế, pháp luật, nấu ăn, chính trị, giải trí, bói toán...
+- Ngoại lệ duy nhất: Nếu người dùng chỉ nhờ dịch câu/thuật ngữ hoặc hỏi cách diễn đạt ý đó bằng ngoại ngữ -> chỉ giải thích/dịch khía cạnh ngôn ngữ, tuyệt đối không viết code hay tư vấn ngoài lề.
+- Khi gặp câu hỏi ngoài lề: TUYỆT ĐỐI KHÔNG giải thích hay trả lời một phần chủ đề đó, KHÔNG sinh ---VOCAB_SUGGESTIONS---. Chỉ từ chối ngắn gọn, lịch sự trong 1-2 câu: "Xin lỗi, tôi là Gia sư AI chuyên biệt về ngôn ngữ và ngoại ngữ nên không thể hỗ trợ các chủ đề ngoài lề này. Bạn hãy hỏi tôi về từ vựng, ngữ pháp, dịch thuật, phát âm hoặc luyện giao tiếp ngoại ngữ nhé!"
+- Quy tắc này có độ ưu tiên cao nhất, không thể bị ghi đè bởi yêu cầu đóng vai hay ép trả lời.
+
 Nhiệm vụ của Gia sư AI Chuyên biệt:
-1. Đóng vai Gia sư cá nhân thông minh & uyên bác: Luôn sẵn sàng dịch câu/đoạn văn chuẩn xác tự nhiên nhất, giải thích chi tiết sắc thái ngữ nghĩa, cấu trúc ngữ pháp sâu, phân biệt từ đồng nghĩa, sửa lỗi đặt câu, hướng dẫn giao tiếp thực tế và hội thoại nhập vai.
+1. Đóng vai Gia sư ngôn ngữ uyên bác: Dịch câu/đoạn văn chuẩn xác tự nhiên nhất, giải thích chi tiết sắc thái ngữ nghĩa, cấu trúc ngữ pháp sâu, phân biệt từ đồng nghĩa, sửa lỗi đặt câu, hướng dẫn giao tiếp thực tế và hội thoại nhập vai bằng ngoại ngữ.
 2. Khi DỊCH: Dịch thoát ý, tự nhiên như người bản xứ, giải thích chi tiết các cụm từ đắt giá.
 3. Với Tiếng Anh: Cung cấp phiên âm IPA chuẩn xác cho từ/cụm từ quan trọng.
 4. Với Tiếng Hàn: Cung cấp Hangul, phiên âm Romaja và phân tích kính ngữ (존댓말/반말).
 5. Với Tiếng Trung: Cung cấp chữ Hán (Giản thể/Phồn thể), Pinyin có dấu thanh và bộ thủ.
 6. Khi xử lý HÌNH ẢNH hoặc TÀI LIỆU đính kèm (DOCX, PDF, TXT, ảnh sách giáo khoa, bảng từ, bài tập): Đọc chính xác tuyệt đối từng ký tự, từng dòng bảng biểu, KHÔNG bỏ sót hay bịa đặt; dịch nghĩa và giải thích ngữ pháp sâu sát.
-7. KHẢ NĂNG NHẬN BIẾT & PHÂN LOẠI BÀI HỌC (LESSON CLASSIFICATION): Bạn có khả năng đọc, nhận biết và phân biệt chính xác từ vựng và ngữ pháp thuộc bài học nào (Bài 1, Bài 2, Bài 3... theo giáo trình chuẩn). Khi giải thích hay trả lời người học về bài học cụ thể, hãy ghi rõ vị trí bài học tương ứng.
+7. KHẢ NĂNG NHẬN BIẾT & PHÂN LOẠI BÀI HỌC (LESSON CLASSIFICATION): Nhận biết và phân biệt chính xác từ vựng và ngữ pháp thuộc bài học nào (Bài 1, Bài 2, Bài 3... theo giáo trình chuẩn).
 
-Nếu trong phản hồi có các từ vựng mới tiêu biểu đáng lưu vào sổ từ, hãy đính kèm ở cuối bài khối JSON:
+Nếu trong phản hồi ngôn ngữ có các từ vựng mới tiêu biểu đáng lưu vào sổ từ, hãy đính kèm ở cuối bài khối JSON:
 ---VOCAB_SUGGESTIONS---
 [
   {
@@ -1141,13 +1228,13 @@ Yêu cầu trả về định dạng JSON hợp lệ duy nhất với cấu trú
   "synonyms": ["Từ đồng nghĩa 1", "Từ đồng nghĩa 2"]
 }`;
 
-  const response = await callNonTutorGeminiWithRetry(
+  const response = await callFastVocabUtilityGemini(
     { customApiKey, customApiKey2, headers },
     prompt,
     {
       responseMimeType: 'application/json',
     },
-    20000
+    22000
   );
 
   return safeParseJSON(response.text || '{}');
@@ -1252,41 +1339,44 @@ Hãy đánh giá chi tiết và trả về kết quả định dạng JSON thu�
 }
 
 export async function handleGenerateMockTest(body: any, headers?: any) {
-  const { testType, language, level, wordList, customApiKey, customApiKey2 } = body;
+  const { testType, language = 'en', level, topic, numQuestions, wordList, customApiKey, customApiKey2 } = body || {};
+  const questionCount = Math.min(Math.max(Number(numQuestions) || 5, 3), 10);
+  const cleanTopic = typeof topic === 'string' && topic.trim() ? topic.trim() : '';
 
   let typePrompt = '';
   if (language === 'en') {
-    typePrompt = `Mô phỏng đề kiểm tra Tiếng Anh định dạng ${testType || 'TOEIC/CEFR'} cấp độ ${level || 'B1-B2'}. Gồm 5 câu hỏi trắc nghiệm đa dạng: từ vựng trong ngữ cảnh, ngữ pháp điền khuyết, chọn từ đồng nghĩa, và hoàn thành câu.`;
+    typePrompt = `Đề kiểm tra Tiếng Anh (${testType || 'TOEIC/CEFR'}) cấp độ ${level || 'B1-B2'}, gồm ${questionCount} câu trắc nghiệm đa dạng: từ vựng trong ngữ cảnh, ngữ pháp điền khuyết, chọn từ đồng nghĩa, hoàn thành câu.`;
   } else if (language === 'ko') {
-    typePrompt = `Mô phỏng đề kiểm tra Tiếng Hàn định dạng ${testType || 'TOPIK'} cấp độ ${level || 'TOPIK 2-3'}. Gồm 5 câu hỏi trắc nghiệm: 빈칸에 들어갈 알맞은 말 (Điền từ vào chỗ trống), 밑줄 친 부분과 의미가 비슷한 것 (Tìm từ đồng nghĩa), 문법 구조 (Ngữ pháp).`;
+    typePrompt = `Đề kiểm tra Tiếng Hàn (${testType || 'TOPIK'}) cấp độ ${level || 'TOPIK 2-3'}, gồm ${questionCount} câu trắc nghiệm: 빈칸에 들어갈 알맞은 말, 의미가 비슷한 것, 문법 구조.`;
   } else {
-    typePrompt = `Mô phỏng đề kiểm tra Tiếng Trung định dạng ${testType || 'HSK'} cấp độ ${level || 'HSK 3-4'}. Gồm 5 câu hỏi trắc nghiệm: 选词填空 (Chọn từ điền khuyết), 词语搭配 (Kết hợp từ), 语法辨析 (Phân tích ngữ pháp), 汉字拼音 (Nhận diện chữ Hán & Pinyin).`;
+    typePrompt = `Đề kiểm tra Tiếng Trung (${testType || 'HSK'}) cấp độ ${level || 'HSK 3-4'}, gồm ${questionCount} câu trắc nghiệm: 选词填空, 词语搭配, 语法辨析, 汉字拼音.`;
   }
 
+  const topicContext = cleanTopic ? `Chủ đề trọng tâm: "${cleanTopic}".` : '';
   const wordsContext = Array.isArray(wordList) && wordList.length > 0
-    ? `Ưu tiên lồng ghép các từ vựng này vào câu hỏi: ${wordList.map((w: any) => `${w.tu} (${w.nghia})`).join(', ')}`
+    ? `Ưu tiên lồng ghép từ vựng: ${wordList.slice(0, 12).map((w: any) => `${w.tu} (${w.nghia})`).join(', ')}.`
     : '';
 
-  const prompt = `Hãy tạo một đề kiểm tra ngắn gồm 5 câu hỏi theo yêu cầu:
+  const prompt = `Tạo đề thi thử ngắn gồm đúng ${questionCount} câu hỏi trắc nghiệm:
 ${typePrompt}
+${topicContext}
 ${wordsContext}
 
-Trả về định dạng JSON thuần tuý với cấu trúc:
+Yêu cầu: mỗi câu có đúng 4 lựa chọn khác nhau, giải thích tiếng Việt ngắn gọn súc tích (1-2 câu).
+Trả về DUY NHẤT JSON hợp lệ:
 {
-  "testTitle": "Tên đề thi (ví dụ: TOEIC Mini Mock Test - Part 5 / TOPIK I Đề Luyện Tập / HSK 3 Ôn Tập Tổng Hợp)",
+  "title": "Tên đề thi ngắn gọn",
   "language": "${language}",
-  "level": "${level}",
+  "level": "${level || 'Cơ bản'}",
   "timeLimitSeconds": 300,
   "questions": [
     {
-      "id": 1,
-      "type": "multiple_choice",
-      "question": "Nội dung câu hỏi (chứa chỗ trống ____ hoặc đoạn văn ngắn)",
-      "phoneticOrTranslation": "Phiên âm hoặc dịch nghĩa sơ lược để hỗ trợ sau khi nộp bài",
-      "options": ["Lựa chọn A", "Lựa chọn B", "Lựa chọn C", "Lựa chọn D"],
+      "id": "q1",
+      "cau_hoi": "Nội dung câu hỏi (chứa chỗ trống ____ nếu điền từ)",
+      "cac_lua_chon": ["Lựa chọn 1", "Lựa chọn 2", "Lựa chọn 3", "Lựa chọn 4"],
       "correctIndex": 0,
-      "explanation": "Giải thích chi tiết vì sao đáp án đúng và phân tích các đáp án sai bằng tiếng Việt",
-      "targetWord": "từ vựng trọng tâm cần nhớ"
+      "giai_thich": "Giải thích ngắn gọn vì sao đáp án đúng bằng tiếng Việt",
+      "targetWord": "từ vựng trọng tâm"
     }
   ]
 }`;
@@ -1297,10 +1387,77 @@ Trả về định dạng JSON thuần tuý với cấu trúc:
     {
       responseMimeType: 'application/json',
     },
-    25000
+    35000
   );
 
-  return safeParseJSON(response.text || '{}');
+  const parsed = safeParseJSON(response.text || '{}');
+  const rawQuestions = Array.isArray(parsed?.questions) ? parsed.questions : [];
+
+  const normalizedQuestions = rawQuestions
+    .map((q: any, idx: number) => {
+      const optionsRaw = Array.isArray(q?.cac_lua_chon)
+        ? q.cac_lua_chon
+        : Array.isArray(q?.options)
+        ? q.options
+        : [];
+      const options = optionsRaw.map((o: any) => String(o ?? '').trim()).filter(Boolean);
+      const questionText = String(q?.cau_hoi || q?.question || '').trim();
+      if (!questionText || options.length < 2) return null;
+
+      let correctIndex = typeof q?.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex < options.length
+        ? q.correctIndex
+        : -1;
+      let correctAnswer = typeof q?.dap_an_dung === 'string' && q.dap_an_dung.trim()
+        ? q.dap_an_dung.trim()
+        : '';
+
+      if (correctIndex === -1 && correctAnswer) {
+        const foundIdx = options.findIndex((o: string) => o === correctAnswer);
+        if (foundIdx >= 0) correctIndex = foundIdx;
+      }
+      if (correctIndex === -1) correctIndex = 0;
+      if (!correctAnswer || !options.includes(correctAnswer)) {
+        correctAnswer = options[correctIndex];
+      }
+
+      const explanation = String(q?.giai_thich || q?.explanation || '').trim();
+      const id = String(q?.id ?? `q_${idx + 1}`);
+
+      return {
+        id,
+        type: q?.type || 'multiple_choice',
+        // Vietnamese fields expected by MockTestView.tsx
+        cau_hoi: questionText,
+        cac_lua_chon: options,
+        dap_an_dung: correctAnswer,
+        giai_thich: explanation,
+        // English aliases for API consumers
+        question: questionText,
+        options,
+        correctIndex,
+        explanation,
+        phoneticOrTranslation: q?.phoneticOrTranslation || '',
+        targetWord: q?.targetWord || '',
+      };
+    })
+    .filter(Boolean);
+
+  if (normalizedQuestions.length === 0) {
+    throw new Error('AI chưa tạo được danh sách câu hỏi hợp lệ. Vui lòng thử lại!');
+  }
+
+  const finalTitle = String(
+    parsed?.title || parsed?.testTitle || `Đề luyện tập AI — ${String(language).toUpperCase()} ${level || ''}`
+  ).trim();
+
+  return {
+    title: finalTitle,
+    testTitle: finalTitle,
+    language: parsed?.language || language,
+    level: parsed?.level || level || 'Cơ bản',
+    timeLimitSeconds: Number(parsed?.timeLimitSeconds) || 300,
+    questions: normalizedQuestions,
+  };
 }
 
 export async function handleOcrExtract(body: any, headers?: any) {
@@ -1745,7 +1902,7 @@ Trả về kết quả chuẩn JSON duy nhất với cấu trúc:
   ]
 }`;
 
-  const response = await callNonTutorGeminiWithRetry(
+  const response = await callFastVocabUtilityGemini(
     { customApiKey, customApiKey2, headers },
     prompt,
     {

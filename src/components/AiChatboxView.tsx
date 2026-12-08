@@ -109,7 +109,7 @@ export const AiChatboxView: React.FC = () => {
   const defaultWelcomeMsg: ExtendedChatMessage = {
     id: 'msg_welcome',
     sender: 'ai',
-    text: `Xin chào ${currentUser.ten}! Tôi là **Gia Sư AI Đa Nhiệm** đồng hành cùng bạn học môn **${currentLangInfo.name} (${currentLangInfo.nativeName})**.\n\nTôi vừa là chuyên gia ngôn ngữ, vừa có thể hỗ trợ bạn điều khiển học tập:\n• **Học thuật**: Dịch thoát ý, giải thích ngữ pháp sâu, phiên âm IPA/Romaja/Pinyin, OCR ảnh bài tập\n• **Lối tắt hành động**: Mở nhanh game, chuyển sổ từ vựng/ngữ pháp, xem tiến độ SRS hôm nay\n• **Lưu từ 1 chạm**: Thêm từ vựng mới vào sổ từ (kèm bước xác nhận an toàn)\n\nHãy nhập câu hỏi hoặc yêu cầu bất kỳ để bắt đầu nhé!`,
+    text: `Xin chào ${currentUser.ten}! Tôi là **Gia Sư AI Chuyên Biệt Về Ngôn Ngữ** đồng hành cùng bạn học **${currentLangInfo.name} (${currentLangInfo.nativeName})** và các ngoại ngữ khác.\n\nTôi tập trung 100% vào các chủ đề ngôn ngữ & học ngoại ngữ:\n• **Ngôn ngữ & Học thuật**: Dịch thoát ý, giải thích ngữ pháp sâu, từ vựng, phiên âm IPA/Romaja/Pinyin, luyện hội thoại, đọc tài liệu Word/PDF/ảnh\n• **Lối tắt học tập**: Mở nhanh game ôn từ, chuyển sổ từ vựng/ngữ pháp, xem tiến độ SRS hôm nay\n• **Lưu từ 1 chạm**: Thêm từ vựng mới vào sổ từ (kèm bước xác nhận an toàn)\n\nHãy đặt câu hỏi bất kỳ về ngôn ngữ hoặc ngoại ngữ để bắt đầu nhé!`,
     timestamp: new Date().toISOString(),
     actions: [
       {

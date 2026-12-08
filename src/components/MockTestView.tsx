@@ -37,6 +37,7 @@ export const MockTestView: React.FC = () => {
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [timeLeft, setTimeLeft] = useState(600); // 10 mins
   const [isAiGenerating, setIsAiGenerating] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
 
   // Custom AI test generator parameters
   const [genTopic, setGenTopic] = useState('');
@@ -97,6 +98,7 @@ export const MockTestView: React.FC = () => {
 
   const handleGenerateAiTest = async () => {
     setIsAiGenerating(true);
+    setAiError(null);
     try {
       const response = await fetch('/api/gemini/generate-mock-test', {
         method: 'POST',
@@ -109,24 +111,51 @@ export const MockTestView: React.FC = () => {
         }),
       });
 
-      if (!response.ok) throw new Error('Failed to generate mock examination');
-
-      const data = await response.json();
-      if (data && data.questions) {
-        const customTest = {
-          id: `ai_test_${Date.now()}`,
-          tieu_de: data.title || `AI Examination — ${currentLangInfo.name} ${genLevel}`,
-          loai_de: `${currentLangInfo.examType} AI Gen` as any,
-          ngon_ngu: currentLanguage,
-          cap_do: genLevel,
-          thoi_luong_phut: 8,
-          questions: data.questions,
-        };
-        startTest(customTest);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data?.error || 'Không thể tạo đề thi AI lúc này. Vui lòng thử lại!');
       }
+
+      const rawQuestions = Array.isArray(data?.questions) ? data.questions : [];
+      const normalizedQuestions = rawQuestions
+        .map((q: any, idx: number) => {
+          const choices = Array.isArray(q?.cac_lua_chon)
+            ? q.cac_lua_chon
+            : Array.isArray(q?.options)
+            ? q.options
+            : [];
+          const questionText = q?.cau_hoi || q?.question || '';
+          if (!questionText || choices.length === 0) return null;
+          const correctIdx = typeof q?.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex < choices.length
+            ? q.correctIndex
+            : 0;
+          return {
+            id: String(q?.id ?? `ai_q_${idx + 1}`),
+            cau_hoi: questionText,
+            cac_lua_chon: choices.map(String),
+            dap_an_dung: q?.dap_an_dung || choices[correctIdx] || choices[0],
+            giai_thich: q?.giai_thich || q?.explanation || '',
+          };
+        })
+        .filter(Boolean);
+
+      if (normalizedQuestions.length === 0) {
+        throw new Error('AI chưa trả về câu hỏi hợp lệ. Vui lòng bấm tạo đề lại!');
+      }
+
+      const customTest = {
+        id: `ai_test_${Date.now()}`,
+        tieu_de: data.title || data.testTitle || `AI Examination — ${currentLangInfo.name} ${genLevel}`,
+        loai_de: `${currentLangInfo.examType} AI Gen` as any,
+        ngon_ngu: currentLanguage,
+        cap_do: genLevel,
+        thoi_luong_phut: 8,
+        questions: normalizedQuestions,
+      };
+      startTest(customTest);
     } catch (err: any) {
       console.error(err);
-      alert('Error connecting to AI exam generator: ' + err.message);
+      setAiError(err?.message || 'Lỗi kết nối đến máy chủ tạo đề thi AI. Vui lòng thử lại!');
     } finally {
       setIsAiGenerating(false);
     }
@@ -304,9 +333,22 @@ export const MockTestView: React.FC = () => {
             </h2>
           </div>
           <span className="text-[10px] font-mono bg-white px-2 py-0.5 border border-[#1A1A1A]">
-            Động cơ Gemini 3.7 Flash
+            Động cơ Gemini AI
           </span>
         </div>
+
+        {aiError && (
+          <div className="p-3 bg-rose-50 border border-rose-700 text-rose-900 text-xs font-mono flex items-center justify-between gap-2">
+            <span>{aiError}</span>
+            <button
+              type="button"
+              onClick={() => setAiError(null)}
+              className="px-2 py-0.5 border border-rose-700 bg-white text-[10px] font-bold uppercase hover:bg-rose-100 shrink-0"
+            >
+              Đóng
+            </button>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
           <div className="sm:col-span-6">

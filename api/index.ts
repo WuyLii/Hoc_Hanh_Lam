@@ -13,16 +13,17 @@ import {
 } from '../src/server/geminiHandlers.ts';
 import { fetchPublicSpreadsheet } from '../src/server/sheetsHelper.ts';
 import { cleanDeduplicateVocab, cleanDeduplicateGrammar } from '../src/utils/deduplicate.ts';
+import { matchVocabulary } from '../src/utils/searchHelper.ts';
 import { INITIAL_VOCABULARY, INITIAL_GRAMMAR } from '../src/data/seedData.ts';
-import { handleTutorAgent } from '../src/server/tutorAgent.ts';
+import { handleTutorAgent, handleTutorAgentStream } from '../src/server/tutorAgent.ts';
 
 const app = express();
-app.use(express.json({ limit: '25mb' }));
+app.use(express.json({ limit: '50mb' }));
 
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-client-id, x-gemini-key-1, x-gemini-key-2');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-client-id, x-gemini-api-key, x-gemini-api-key-2, x-gemini-key, x-gemini-key-1, x-gemini-key-2');
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
@@ -264,6 +265,37 @@ app.post('/api/tutor/agent', async (req, res) => {
   }
 });
 
+app.post('/api/tutor/agent/stream', async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof (res as any).flushHeaders === 'function') {
+    (res as any).flushHeaders();
+  }
+
+  const sendEvent = (payload: any) => {
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  try {
+    const clientIp = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || 'unknown';
+    const finalResult = await handleTutorAgentStream(req.body, req.headers, clientIp, (deltaText) => {
+      sendEvent({ type: 'chunk', text: deltaText });
+    });
+    sendEvent({ type: 'done', data: finalResult });
+  } catch (error: any) {
+    console.error('Error in Vercel /api/tutor/agent/stream:', error);
+    sendEvent({ type: 'error', error: error?.message || 'Lỗi xử lý luồng Gia sư AI' });
+  } finally {
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
+});
+
 app.post('/api/gemini/generate-example', async (req, res) => {
   try {
     const result = await handleGenerateExample(req.body, req.headers);
@@ -346,41 +378,11 @@ app.post('/api/gemini/fill-missing-bilingual', async (req, res) => {
 // 7.5. Deep Academic Bilingual Dictionary Lookup (2 Dedicated Isolated Models)
 app.post('/api/gemini/dictionary-lookup', async (req, res) => {
   try {
-    const result = await handleDictionaryLookup(req.body, req.headers);
+    const result = await handleDictionaryLookup(req.body, req.headers, memoryStore.vocabulary);
     res.json(result);
   } catch (error: any) {
     console.error('Error in Vercel API /api/gemini/dictionary-lookup:', error);
-    const q = req.body?.query || 'từ khóa';
-    const lang = req.body?.language || 'en';
-    res.json({
-      found: true,
-      word: q,
-      originalScript: q,
-      phonetic: '',
-      partOfSpeech: 'Từ vựng',
-      level: 'Cơ bản',
-      bai_hoc: 'Tra cứu nhanh',
-      primaryMeaning: `Tra cứu cho: ${q}`,
-      additionalMeanings: [],
-      hanVietOrRoot: '',
-      englishMeaning: lang === 'en' ? q : '',
-      koreanMeaning: lang === 'ko' ? q : '',
-      chineseMeaning: lang === 'zh' ? q : '',
-      definition: `Thông tin tra cứu nhanh cho từ "${q}".`,
-      examples: [{ sentence: `Example with "${q}".`, phonetic: '', translation: `Ví dụ sử dụng từ "${q}".` }],
-      synonyms: [],
-      antonyms: [],
-      collocations: [],
-      conjugationsOrForms: [],
-      grammarNotes: '',
-      mnemonic: '',
-      query: q,
-      language: lang,
-      aiModel: 'Hệ thống dự phòng',
-      aiModelId: 'fallback',
-      turn: 1,
-      fromCache: false,
-    });
+    res.status(500).json({ error: error?.message || 'Lỗi khi tra cứu từ điển' });
   }
 });
 
@@ -399,12 +401,16 @@ app.get('/api/vocabulary', (req, res) => {
       list = list.filter((item: any) => item.cap_do === level || (item.cap_do && item.cap_do.includes(String(level))));
     }
     if (search) {
-      const q = String(search).toLowerCase().trim();
-      list = list.filter((item: any) =>
-        (item.tu && item.tu.toLowerCase().includes(q)) ||
-        (item.nghia && item.nghia.toLowerCase().includes(q)) ||
-        (item.phien_am && item.phien_am.toLowerCase().includes(q))
-      );
+      const q = String(search).trim();
+      const scoredList: { item: any; score: number }[] = [];
+      for (const item of list) {
+        const matchRes = matchVocabulary(item, q, 'both');
+        if (matchRes.matches) {
+          scoredList.push({ item, score: matchRes.score });
+        }
+      }
+      scoredList.sort((a, b) => b.score - a.score);
+      list = scoredList.map((entry) => entry.item);
     }
     const total = list.length;
     if (limit && page) {
@@ -438,11 +444,252 @@ app.post('/api/vocabulary', (req, res) => {
     if (!Array.isArray(memoryStore.vocabulary)) {
       memoryStore.vocabulary = [];
     }
-    memoryStore.vocabulary = cleanDeduplicateVocab([item, ...memoryStore.vocabulary]);
+    const existingIdx = memoryStore.vocabulary.findIndex((w: any) => w.word_id === item.word_id);
+    if (existingIdx >= 0) {
+      memoryStore.vocabulary[existingIdx] = { ...memoryStore.vocabulary[existingIdx], ...item };
+    } else {
+      item.retention_level = item.retention_level || 'chua_danh_gia';
+      memoryStore.vocabulary.unshift(item);
+    }
+    memoryStore.vocabulary = cleanDeduplicateVocab(memoryStore.vocabulary);
     memoryStore.lastUpdated = new Date().toISOString();
     res.json({ success: true, item, total: memoryStore.vocabulary.length });
   } catch (e: any) {
     res.status(500).json({ error: e?.message || 'Lỗi lưu từ vựng' });
+  }
+});
+
+app.post('/api/vocabulary/batch-add', (req, res) => {
+  try {
+    const { items } = req.body;
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.json({ success: true, count: 0 });
+    }
+    if (!Array.isArray(memoryStore.vocabulary)) memoryStore.vocabulary = [];
+    memoryStore.vocabulary = cleanDeduplicateVocab([...items, ...memoryStore.vocabulary]);
+    memoryStore.lastUpdated = new Date().toISOString();
+    res.json({ success: true, count: items.length, total: memoryStore.vocabulary.length, lastUpdated: memoryStore.lastUpdated });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi thêm hàng loạt từ vựng' });
+  }
+});
+
+const updateWordInVercelMemory = (wordId: string, updates: any) => {
+  if (!Array.isArray(memoryStore.vocabulary)) memoryStore.vocabulary = [];
+  const searchId = String(wordId || '').trim();
+  const searchTu = String(updates?.tu || '').trim().toLowerCase();
+  const searchLang = String(updates?.ngon_ngu || '').trim().toLowerCase();
+
+  let idx = searchId ? memoryStore.vocabulary.findIndex((w: any) => w.word_id === searchId) : -1;
+  if (idx < 0 && searchTu) {
+    idx = memoryStore.vocabulary.findIndex(
+      (w: any) =>
+        (w.tu || '').trim().toLowerCase() === searchTu &&
+        (!searchLang || (w.ngon_ngu || '').trim().toLowerCase() === searchLang)
+    );
+  }
+
+  if (idx >= 0) {
+    memoryStore.vocabulary[idx] = { ...memoryStore.vocabulary[idx], ...updates };
+    memoryStore.lastUpdated = new Date().toISOString();
+    return memoryStore.vocabulary[idx];
+  }
+
+  const newItem = {
+    word_id: searchId || `w_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    tu: updates?.tu || '',
+    nghia: updates?.nghia || '',
+    ngon_ngu: updates?.ngon_ngu || 'en',
+    retention_level: updates?.retention_level || 'chua_danh_gia',
+    ...updates,
+  };
+  memoryStore.vocabulary.unshift(newItem);
+  memoryStore.lastUpdated = new Date().toISOString();
+  return newItem;
+};
+
+app.put('/api/vocabulary/:id', (req, res) => {
+  try {
+    const updatedItem = updateWordInVercelMemory(req.params.id, req.body || {});
+    res.json({ success: true, item: updatedItem, lastUpdated: memoryStore.lastUpdated });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi cập nhật từ vựng' });
+  }
+});
+
+app.post('/api/vocabulary/status-update', (req, res) => {
+  try {
+    const updates = req.body || {};
+    const wordId = updates.word_id || String(req.query.id || '');
+    const updatedItem = updateWordInVercelMemory(wordId, updates);
+    res.json({ success: true, item: updatedItem, lastUpdated: memoryStore.lastUpdated });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi cập nhật trạng thái từ vựng' });
+  }
+});
+
+app.delete('/api/vocabulary/:id', (req, res) => {
+  try {
+    if (!Array.isArray(memoryStore.vocabulary)) memoryStore.vocabulary = [];
+    const before = memoryStore.vocabulary.length;
+    memoryStore.vocabulary = memoryStore.vocabulary.filter((w: any) => w.word_id !== req.params.id);
+    const deleted = before > memoryStore.vocabulary.length;
+    if (deleted) memoryStore.lastUpdated = new Date().toISOString();
+    res.json({ success: true, deleted, total: memoryStore.vocabulary.length });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi xóa từ vựng' });
+  }
+});
+
+app.post('/api/vocabulary/batch-delete', (req, res) => {
+  try {
+    const { ids } = req.body || {};
+    if (!Array.isArray(ids)) return res.status(400).json({ error: 'Danh sách ID không hợp lệ' });
+    const idSet = new Set(ids);
+    if (!Array.isArray(memoryStore.vocabulary)) memoryStore.vocabulary = [];
+    memoryStore.vocabulary = memoryStore.vocabulary.filter((w: any) => !idSet.has(w.word_id));
+    memoryStore.lastUpdated = new Date().toISOString();
+    res.json({ success: true, total: memoryStore.vocabulary.length });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi xóa hàng loạt từ vựng' });
+  }
+});
+
+// Direct Grammar REST Endpoints
+app.get('/api/grammar', (req, res) => {
+  try {
+    const { lang } = req.query;
+    let list = memoryStore.grammar || [];
+    if (lang) list = list.filter((g: any) => g.ngon_ngu === lang);
+    res.json({ success: true, grammar: list, total: list.length });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi đọc ngữ pháp' });
+  }
+});
+
+app.post('/api/grammar', (req, res) => {
+  try {
+    const item = req.body;
+    if (!item || !item.cau_truc) return res.status(400).json({ error: 'Thiếu cấu trúc ngữ pháp' });
+    if (!item.grammar_id) item.grammar_id = `g_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    if (!Array.isArray(memoryStore.grammar)) memoryStore.grammar = [];
+    memoryStore.grammar.unshift(item);
+    memoryStore.grammar = cleanDeduplicateGrammar(memoryStore.grammar);
+    memoryStore.lastUpdated = new Date().toISOString();
+    res.json({ success: true, item });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi lưu ngữ pháp' });
+  }
+});
+
+app.post('/api/grammar/batch-add', (req, res) => {
+  try {
+    const { items } = req.body || {};
+    if (!Array.isArray(items) || items.length === 0) return res.json({ success: true, count: 0 });
+    if (!Array.isArray(memoryStore.grammar)) memoryStore.grammar = [];
+    memoryStore.grammar = cleanDeduplicateGrammar([...items, ...memoryStore.grammar]);
+    memoryStore.lastUpdated = new Date().toISOString();
+    res.json({ success: true, count: items.length, total: memoryStore.grammar.length, lastUpdated: memoryStore.lastUpdated });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi thêm hàng loạt ngữ pháp' });
+  }
+});
+
+app.put('/api/grammar/:id', (req, res) => {
+  try {
+    if (!Array.isArray(memoryStore.grammar)) memoryStore.grammar = [];
+    const idx = memoryStore.grammar.findIndex((g: any) => g.grammar_id === req.params.id);
+    if (idx >= 0) {
+      memoryStore.grammar[idx] = { ...memoryStore.grammar[idx], ...(req.body || {}) };
+      memoryStore.lastUpdated = new Date().toISOString();
+      res.json({ success: true, item: memoryStore.grammar[idx] });
+    } else {
+      res.status(404).json({ error: 'Không tìm thấy mục ngữ pháp' });
+    }
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi cập nhật ngữ pháp' });
+  }
+});
+
+app.delete('/api/grammar/:id', (req, res) => {
+  try {
+    if (!Array.isArray(memoryStore.grammar)) memoryStore.grammar = [];
+    memoryStore.grammar = memoryStore.grammar.filter((g: any) => g.grammar_id !== req.params.id);
+    memoryStore.lastUpdated = new Date().toISOString();
+    res.json({ success: true, total: memoryStore.grammar.length });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi xóa ngữ pháp' });
+  }
+});
+
+// Direct Decks REST Endpoints
+app.get('/api/decks', (req, res) => {
+  res.json({ success: true, decks: memoryStore.decks || [] });
+});
+
+app.post('/api/decks', (req, res) => {
+  try {
+    const deck = req.body;
+    if (!deck || !deck.ten_bo) return res.status(400).json({ error: 'Thiếu tên bộ thẻ' });
+    if (!deck.deck_id) deck.deck_id = `deck_${Date.now()}`;
+    if (!Array.isArray(memoryStore.decks)) memoryStore.decks = [];
+    const idx = memoryStore.decks.findIndex((d: any) => d.deck_id === deck.deck_id);
+    if (idx >= 0) memoryStore.decks[idx] = { ...memoryStore.decks[idx], ...deck };
+    else memoryStore.decks.unshift(deck);
+    memoryStore.lastUpdated = new Date().toISOString();
+    res.json({ success: true, deck });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi lưu bộ thẻ' });
+  }
+});
+
+app.delete('/api/decks/:id', (req, res) => {
+  try {
+    if (!Array.isArray(memoryStore.decks)) memoryStore.decks = [];
+    memoryStore.decks = memoryStore.decks.filter((d: any) => d.deck_id !== req.params.id);
+    memoryStore.lastUpdated = new Date().toISOString();
+    res.json({ success: true, deckId: req.params.id });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi xóa bộ thẻ' });
+  }
+});
+
+// User Profile REST Endpoint
+app.put('/api/user', (req, res) => {
+  try {
+    memoryStore.currentUser = { ...(memoryStore.currentUser || {}), ...(req.body || {}) };
+    memoryStore.lastUpdated = new Date().toISOString();
+    res.json({ success: true, user: memoryStore.currentUser });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi cập nhật người dùng' });
+  }
+});
+
+// Database SQL Schema & Export Endpoints
+app.get('/api/database/sql-schema', (_req, res) => {
+  const schemaSql = `CREATE TABLE IF NOT EXISTS vocabulary (word_id VARCHAR(100) PRIMARY KEY, tu VARCHAR(255) NOT NULL, nghia TEXT NOT NULL, phien_am VARCHAR(255), loai_tu VARCHAR(100), vi_du TEXT, vi_du_dich TEXT, nghia_tieng_han TEXT, nghia_tieng_anh TEXT, ngon_ngu VARCHAR(10) NOT NULL DEFAULT 'en', chu_de VARCHAR(100), cap_do VARCHAR(100));\nCREATE TABLE IF NOT EXISTS grammar (grammar_id VARCHAR(100) PRIMARY KEY, cau_truc VARCHAR(255) NOT NULL, giai_thich TEXT NOT NULL, vi_du TEXT, vi_du_dich TEXT, ngon_ngu VARCHAR(10) NOT NULL DEFAULT 'en', cap_do VARCHAR(100), chu_de VARCHAR(100));\n`;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.send(schemaSql);
+});
+
+app.post('/api/database/export-sql', (_req, res) => {
+  try {
+    const vocab = memoryStore.vocabulary || [];
+    const grammar = memoryStore.grammar || [];
+    const escapeSql = (str: any) => (str ? `'${String(str).replace(/'/g, "''")}'` : 'NULL');
+    let sql = `-- Polyglot Hub SQL Dump (${new Date().toISOString()})\n\nBEGIN;\n\n`;
+    vocab.forEach((v: any) => {
+      sql += `INSERT INTO vocabulary (word_id, tu, nghia, phien_am, loai_tu, vi_du, vi_du_dich, nghia_tieng_han, nghia_tieng_anh, ngon_ngu, chu_de, cap_do) VALUES (${escapeSql(v.word_id)}, ${escapeSql(v.tu)}, ${escapeSql(v.nghia)}, ${escapeSql(v.phien_am)}, ${escapeSql(v.loai_tu)}, ${escapeSql(v.vi_du)}, ${escapeSql(v.vi_du_dich)}, ${escapeSql(v.nghia_tieng_han)}, ${escapeSql(v.nghia_tieng_anh)}, ${escapeSql(v.ngon_ngu)}, ${escapeSql(v.chu_de)}, ${escapeSql(v.cap_do)}) ON CONFLICT (word_id) DO NOTHING;\n`;
+    });
+    grammar.forEach((g: any) => {
+      sql += `INSERT INTO grammar (grammar_id, cau_truc, giai_thich, vi_du, vi_du_dich, ngon_ngu, cap_do, chu_de) VALUES (${escapeSql(g.grammar_id)}, ${escapeSql(g.cau_truc)}, ${escapeSql(g.giai_thich || g.y_nghia)}, ${escapeSql(g.vi_du)}, ${escapeSql(g.vi_du_dich)}, ${escapeSql(g.ngon_ngu)}, ${escapeSql(g.cap_do)}, ${escapeSql(g.chu_de)}) ON CONFLICT (grammar_id) DO NOTHING;\n`;
+    });
+    sql += `\nCOMMIT;\n`;
+    res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="polyglot_hub_database_backup.sql"');
+    res.send(sql);
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Lỗi xuất file SQL' });
   }
 });
 

@@ -301,7 +301,7 @@ async function startServer() {
   app.post('/api/gemini/correct-journal', handleJournalReview);
 
   // 5. Dynamic Standardized Mock Test Generator (TOEIC/IELTS, TOPIK, HSK)
-  app.post('/api/gemini/generate-mock-test', async (req, res) => {
+  const handleMockTestRequest = async (req: express.Request, res: express.Response) => {
     try {
       const result = await handleGenerateMockTest(req.body, req.headers);
       res.json(result);
@@ -309,7 +309,9 @@ async function startServer() {
       console.error('Error in /api/gemini/generate-mock-test:', error);
       res.status(500).json({ error: error?.message || 'Lỗi khi tạo đề thi thử' });
     }
-  });
+  };
+  app.post('/api/gemini/generate-mock-test', handleMockTestRequest);
+  app.post('/api/gemini/mock-test', handleMockTestRequest);
 
   // 6. OCR Photo Extractor to Vocabulary Deck (Supports Multiple Images)
   app.post('/api/gemini/ocr-extract', async (req, res) => {

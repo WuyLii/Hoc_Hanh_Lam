@@ -163,12 +163,12 @@ export const GeminiDualKeySettings: React.FC = () => {
         </div>
       </div>
 
-      {/* 3-Tier AI System Partitioning Architecture */}
+      {/* 3-Tier Free-Tier Quota-Maximizing AI Partitioning Architecture */}
       <div className="p-6 bg-white border-2 border-[#1A1A1A] editorial-shadow space-y-5">
         <div className="flex items-center gap-2 border-b border-stone-200 pb-3">
           <Layers className="w-5 h-5 text-indigo-600" />
           <h3 className="text-lg font-serif font-black text-[#1A1A1A]">
-            Kiến Trúc Phân Chia 3 Nhóm AI Chuyên Biệt (AI Partitioning)
+            Phân Chia 3 Nhóm Model Miễn Phí Tối Đa Hạn Mức (Free Tier)
           </h3>
         </div>
 
@@ -178,61 +178,61 @@ export const GeminiDualKeySettings: React.FC = () => {
             <div className="flex items-center gap-2">
               <Bot className="w-4 h-4 text-emerald-700" />
               <h4 className="font-serif font-black text-xs text-emerald-950 uppercase tracking-wide">
-                Nhóm 1: Gia Sư AI (Độc Quyền)
+                Nhóm 1: Gia Sư AI (Chia Tải 2:1)
               </h4>
             </div>
             <p className="text-[11px] text-stone-700 leading-relaxed">
-              Dành riêng cho Gia sư AI đối thoại &amp; sửa bài. Hoạt động độc quyền luân phiên qua từng câu hỏi:
+              Chat streaming &amp; giải đáp ngoại ngữ — chia tải xen kẽ cả 2 model miễn phí để nhân đôi số lượt gọi mỗi ngày:
             </p>
             <ul className="text-[11px] space-y-1.5 font-mono text-emerald-900 bg-white/80 p-2.5 border border-emerald-200">
-              <li>• <strong>AI 1:</strong> Gemini 3.7 Flash</li>
-              <li>• <strong>AI 2:</strong> Gemini 3.1 Pro</li>
-              <li>• <strong>Dự phòng:</strong> Flash Lite</li>
+              <li>• <strong>2 lượt chính:</strong> gemini-3.1-flash-lite</li>
+              <li>• <strong>1 lượt xen kẽ:</strong> gemini-4-hydrogen</li>
+              <li>• <strong>Dự phòng:</strong> Tự đảo chiều 429/503</li>
             </ul>
             <div className="text-[10px] font-mono text-emerald-800 bg-emerald-100/70 px-2 py-1">
-              ✓ Tuyệt đối không chia sẻ với tính năng khác
+              ✓ 100% Free Tier • Tận dụng cả 2 rổ quota
             </div>
           </div>
 
-          {/* Group 2: Dictionary */}
+          {/* Group 2: Dictionary & High-Frequency Vocab */}
           <div className="p-4 bg-amber-50/60 border-2 border-amber-800/60 rounded-none space-y-3">
             <div className="flex items-center gap-2">
               <BookOpen className="w-4 h-4 text-amber-700" />
               <h4 className="font-serif font-black text-xs text-amber-950 uppercase tracking-wide">
-                Nhóm 2: Tra Từ Điển AI (Độc Quyền)
+                Nhóm 2: Từ Điển &amp; Tiện Ích Nhanh
               </h4>
             </div>
             <p className="text-[11px] text-stone-700 leading-relaxed">
-              Dành riêng cho Đại từ điển học thuật song ngữ (Anh - Hàn - Trung - Việt). Luân phiên bảo đảm &gt;100 từ/ngày:
+              Tra từ điển AI, Tạo ví dụ &amp; Bổ sung song ngữ Anh ⇄ Hàn (gọi tần suất cao):
             </p>
             <ul className="text-[11px] space-y-1.5 font-mono text-amber-900 bg-white/80 p-2.5 border border-amber-200">
-              <li>• <strong>AI 1:</strong> Gemini 3.8 Flash</li>
-              <li>• <strong>AI 2:</strong> Gemini Flash Latest</li>
-              <li>• <strong>Bộ đệm:</strong> Lưu 0ms &amp; 0 quota</li>
+              <li>• <strong>Chính:</strong> gemini-3.1-flash-lite</li>
+              <li>• <strong>Dự phòng:</strong> gemini-4-hydrogen</li>
+              <li>• <strong>Bộ đệm:</strong> Kho từ nội bộ 0 quota</li>
             </ul>
             <div className="text-[10px] font-mono text-amber-800 bg-amber-100/70 px-2 py-1">
-              ✓ Độc quyền phân tích học thuật chuyên sâu
+              ✓ Hạn mức miễn phí cao nhất &amp; siêu tốc
             </div>
           </div>
 
-          {/* Group 3: General Tools */}
+          {/* Group 3: Deep Reading & Academic */}
           <div className="p-4 bg-purple-50/60 border-2 border-purple-800/60 rounded-none space-y-3">
             <div className="flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-purple-700" />
               <h4 className="font-serif font-black text-xs text-purple-950 uppercase tracking-wide">
-                Nhóm 3: Các Tính Năng Tiện Ích
+                Nhóm 3: Tài Liệu &amp; Học Thuật Sâu
               </h4>
             </div>
             <p className="text-[11px] text-stone-700 leading-relaxed">
-              Trang bị nhóm mô hình riêng biệt cho các tác vụ tiện ích hỗ trợ người học:
+              Quét OCR ảnh/DOCX/PDF, Bóc tách sách giáo khoa, Tạo đề thi AI, Chấm nhật ký &amp; Nhập vai:
             </p>
             <ul className="text-[11px] space-y-1.5 font-mono text-purple-900 bg-white/80 p-2.5 border border-purple-200">
-              <li>• OCR ảnh &amp; Bóc tách sách</li>
-              <li>• Tạo Đề thi TOEIC/TOPIK/HSK</li>
-              <li>• Chấm nhật ký &amp; Nhập vai tình huống</li>
+              <li>• <strong>Chính:</strong> gemini-4-hydrogen</li>
+              <li>• <strong>Dự phòng:</strong> gemini-3.1-flash-lite</li>
+              <li>• <strong>Phân tải:</strong> X2 qua 2 API Key</li>
             </ul>
             <div className="text-[10px] font-mono text-purple-800 bg-purple-100/70 px-2 py-1">
-              ✓ Tự động thử lại khi quá tải
+              ✓ Tách riêng rổ quota cho tác vụ nặng
             </div>
           </div>
         </div>

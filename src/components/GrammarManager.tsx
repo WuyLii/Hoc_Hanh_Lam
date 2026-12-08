@@ -11,7 +11,6 @@ import {
   Plus,
   Search,
   Volume2,
-  Trash2,
   Edit2,
   X,
   BookMarked,
@@ -45,7 +44,6 @@ export const GrammarManager: React.FC = () => {
     addGrammar,
     batchAddGrammar,
     updateGrammar,
-    deleteGrammar,
     batchDeleteGrammar,
     cleanAllDuplicateGrammar,
     selectedLevelFilter,
@@ -608,20 +606,9 @@ export const GrammarManager: React.FC = () => {
                       <button
                         onClick={() => handleOpenEditModal(item)}
                         className="p-1 border border-[#1A1A1A] hover:bg-[#1A1A1A] hover:text-white transition"
-                        title="Edit Rule"
+                        title="Chỉnh sửa ngữ pháp"
                       >
                         <Edit2 className="w-3 h-3" />
-                      </button>
-                      <button
-                        onClick={() => {
-                          if (confirm(`Remove rule "${item.cau_truc}"?`)) {
-                            deleteGrammar(item.grammar_id);
-                          }
-                        }}
-                        className="p-1 border border-[#1A1A1A] hover:bg-rose-900 hover:text-white transition"
-                        title="Delete"
-                      >
-                        <Trash2 className="w-3 h-3" />
                       </button>
                     </div>
                   </div>
@@ -717,20 +704,9 @@ export const GrammarManager: React.FC = () => {
                     <button
                       onClick={() => handleOpenEditModal(item)}
                       className="p-1.5 border border-[#1A1A1A] hover:bg-[#1A1A1A] hover:text-white transition"
-                      title="Edit Rule"
+                      title="Chỉnh sửa ngữ pháp"
                     >
                       <Edit2 className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      onClick={() => {
-                        if (confirm(`Delete grammar rule "${item.cau_truc}"?`)) {
-                          deleteGrammar(item.grammar_id);
-                        }
-                      }}
-                      className="p-1.5 border border-[#1A1A1A] hover:bg-rose-900 hover:text-white transition"
-                      title="Delete"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>

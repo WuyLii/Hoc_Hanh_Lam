@@ -149,8 +149,25 @@ export const DuplicateGrammarModal: React.FC<DuplicateGrammarModalProps> = ({
     setSelectedForDeletion(new Set());
   };
 
-  // Toggle single item selection
+  // Toggle single item selection (strictly guarantees at least 1 copy remains in each duplicate group)
   const handleToggleItem = (grammarId: string) => {
+    const ownerGroup = duplicateGroups.find((g) => g.items.some((it) => it.grammar_id === grammarId));
+
+    if (!selectedForDeletion.has(grammarId) && ownerGroup) {
+      const selectedCountInGroup = ownerGroup.items.filter((it) =>
+        selectedForDeletion.has(it.grammar_id)
+      ).length;
+
+      if (selectedCountInGroup + 1 >= ownerGroup.items.length) {
+        setNotification({
+          type: 'error',
+          text: `Cần giữ lại ít nhất 1 bản sao cho cấu trúc "${ownerGroup.structureDisplay}" trong cơ sở dữ liệu (chỉ được xóa các bản sao trùng lặp).`,
+        });
+        return;
+      }
+    }
+
+    setNotification(null);
     setSelectedForDeletion((prev) => {
       const next = new Set(prev);
       if (next.has(grammarId)) {
@@ -181,17 +198,35 @@ export const DuplicateGrammarModal: React.FC<DuplicateGrammarModalProps> = ({
     });
   };
 
-  // Perform deletion of selected items
+  // Perform deletion of selected duplicate copies (always preserves at least 1 copy per group)
   const handleExecuteDeleteSelected = async () => {
     if (selectedForDeletion.size === 0) return;
+
+    // Safeguard: never delete all copies of any duplicate group
+    const safeIdsToDelete: string[] = [];
+    duplicateGroups.forEach((group) => {
+      const markedInGroup = group.items.filter((it) => selectedForDeletion.has(it.grammar_id));
+      if (markedInGroup.length === 0) return;
+      const maxDeletable = Math.max(0, group.items.length - 1);
+      markedInGroup.slice(0, maxDeletable).forEach((it) => safeIdsToDelete.push(it.grammar_id));
+    });
+
+    if (safeIdsToDelete.length === 0) {
+      setNotification({
+        type: 'error',
+        text: 'Không có bản sao trùng lặp hợp lệ nào để xóa (mỗi cấu trúc phải giữ lại ít nhất 1 bản gốc).',
+      });
+      setConfirmPending(null);
+      return;
+    }
+
     setIsProcessing(true);
     setNotification(null);
     try {
-      const idsToDelete = Array.from(selectedForDeletion);
-      await onDeleteGrammar(idsToDelete);
+      await onDeleteGrammar(safeIdsToDelete);
       setNotification({
         type: 'success',
-        text: `Đã dọn dẹp và xóa thành công ${idsToDelete.length} cấu trúc ngữ pháp trùng lặp!`,
+        text: `Đã dọn dẹp và xóa thành công ${safeIdsToDelete.length} bản sao ngữ pháp trùng lặp (luôn giữ lại 1 bản gốc cho mỗi cấu trúc)!`,
       });
       setSelectedForDeletion(new Set());
       setConfirmPending(null);
@@ -249,9 +284,18 @@ export const DuplicateGrammarModal: React.FC<DuplicateGrammarModalProps> = ({
     }
   };
 
-  // Delete a single grammar item immediately
+  // Delete a single duplicate grammar copy immediately (only allowed while at least 1 other copy exists)
   const handleDeleteSingleItem = async (grammarId: string, structure: string) => {
-    if (!window.confirm(`Bạn có chắc chắn muốn xóa bản sao ngữ pháp "${structure}" này?`)) {
+    const ownerGroup = duplicateGroups.find((g) => g.items.some((it) => it.grammar_id === grammarId));
+    if (!ownerGroup || ownerGroup.items.length <= 1) {
+      setNotification({
+        type: 'error',
+        text: `Không thể xóa bản gốc duy nhất của cấu trúc "${structure}" khỏi cơ sở dữ liệu.`,
+      });
+      return;
+    }
+
+    if (!window.confirm(`Bạn có chắc chắn muốn xóa bản sao trùng lặp "${structure}" này?`)) {
       return;
     }
     setIsProcessing(true);
@@ -264,7 +308,7 @@ export const DuplicateGrammarModal: React.FC<DuplicateGrammarModalProps> = ({
       });
       setNotification({
         type: 'success',
-        text: `Đã xóa 1 bản sao ngữ pháp "${structure}"!`,
+        text: `Đã xóa 1 bản sao trùng lặp "${structure}"!`,
       });
     } catch (err: any) {
       setNotification({

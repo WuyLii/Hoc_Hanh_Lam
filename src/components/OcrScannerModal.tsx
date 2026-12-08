@@ -266,7 +266,10 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
         }),
       });
 
-      if (!res.ok) throw new Error('Không thể bổ sung đối ứng song ngữ lúc này.');
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Không thể bổ sung đối ứng song ngữ lúc này.');
+      }
       const data = await res.json();
 
       if (Array.isArray(data.results)) {
@@ -284,7 +287,7 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
         );
       }
     } catch (err: any) {
-      alert(err.message || 'Lỗi bổ sung');
+      setScanError(err.message || 'Lỗi bổ sung đối ứng song ngữ');
     } finally {
       setIsEnriching(false);
     }
@@ -304,7 +307,10 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
         }),
       });
 
-      if (!res.ok) throw new Error('Lỗi điền nghĩa');
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Lỗi điền nghĩa đối ứng');
+      }
       const data = await res.json();
       if (Array.isArray(data.results) && data.results[0]) {
         const r = data.results[0];
@@ -322,7 +328,7 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
         );
       }
     } catch (e: any) {
-      alert(e.message || 'Lỗi điền nghĩa');
+      setScanError(e.message || 'Lỗi điền nghĩa đối ứng');
     }
   };
 
