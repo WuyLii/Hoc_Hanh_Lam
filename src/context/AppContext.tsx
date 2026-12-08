@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useMemo } from 'react';
 import {
   UserProfile,
   VocabularyItem,
@@ -177,10 +177,20 @@ function loadFromStorage<T>(key: string, fallback: T): T {
   }
 }
 
+const idbWriteTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
 function saveToStorage<T>(key: string, value: T): void {
-  // 1. Always persist to IndexedDB for large datasets
+  // 1. Debounced persist to IndexedDB for large datasets (tránh ghi tràn ngập IDB khi state đổi liên tục)
   if (IDB_KEYS.has(key)) {
-    idbSet(key, value).catch(() => {});
+    const existingTimer = idbWriteTimers.get(key);
+    if (existingTimer) clearTimeout(existingTimer);
+    idbWriteTimers.set(
+      key,
+      setTimeout(() => {
+        idbWriteTimers.delete(key);
+        idbSet(key, value).catch(() => {});
+      }, 350)
+    );
   }
 
   // 2. Safely persist to localStorage for metadata; skip large collections to avoid QuotaExceededError
@@ -199,6 +209,7 @@ function saveToStorage<T>(key: string, value: T): void {
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const hasInitialServerSyncedRef = useRef<boolean>(false);
   const isApplyingServerStoreRef = useRef<boolean>(false);
+  const lastSupabasePullRef = useRef<number>(0);
   const syncChannelRef = useRef<BroadcastChannel | null>(null);
 
   // Stable unique Client ID for this browser tab/session (prevents ping-pong echo loops)
@@ -676,14 +687,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => saveToStorage('chat_history', chatHistory), [chatHistory]);
   useEffect(() => saveToStorage('sheets_config', sheetsConfig), [sheetsConfig]);
 
-  // Language filtered items
-  const currentLangVocabulary = vocabulary.filter((w) => w.ngon_ngu === currentLanguage);
-  const currentLangDecks = decks.filter((d) => d.ngon_ngu === currentLanguage);
-  const currentLangGrammar = grammar.filter((g) => g.ngon_ngu === currentLanguage);
-  const currentLangListening = listeningExercises.filter((l) => l.ngon_ngu === currentLanguage);
+  // Language filtered items (memoized để giữ nguyên reference, tránh render lại toàn bộ component con)
+  const currentLangVocabulary = useMemo(
+    () => vocabulary.filter((w) => w.ngon_ngu === currentLanguage),
+    [vocabulary, currentLanguage]
+  );
+  const currentLangDecks = useMemo(
+    () => decks.filter((d) => d.ngon_ngu === currentLanguage),
+    [decks, currentLanguage]
+  );
+  const currentLangGrammar = useMemo(
+    () => grammar.filter((g) => g.ngon_ngu === currentLanguage),
+    [grammar, currentLanguage]
+  );
+  const currentLangListening = useMemo(
+    () => listeningExercises.filter((l) => l.ngon_ngu === currentLanguage),
+    [listeningExercises, currentLanguage]
+  );
 
   const updateUser = (updatedProps: Partial<UserProfile>) => {
-    setCurrentUser((prev) => ({ ...prev, ...updatedProps }));
+    setCurrentUser((prev) => {
+      const nextUser = { ...prev, ...updatedProps };
+      if (SupabaseService.isConfigured()) {
+        SupabaseService.saveUserProfile(nextUser).catch(() => {});
+      }
+      return nextUser;
+    });
     safeFetchWithTimeout(
       '/api/user',
       {
@@ -1088,10 +1117,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const resetAllRetentionToUnrated = async (targetLang?: LanguageCode) => {
+    let resetItems: VocabularyItem[] = [];
     setVocabulary((prev) => {
       const updated = prev.map((w) => {
         if (!targetLang || w.ngon_ngu === targetLang) {
-          return {
+          const resetItem: VocabularyItem = {
             ...w,
             retention_level: 'chua_danh_gia' as VocabularyRetentionLevel,
             srs_box: 0,
@@ -1100,12 +1130,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             times_correct: 0,
             last_reviewed: null,
           };
+          resetItems.push(resetItem);
+          return resetItem;
         }
         return w;
       });
       idbSet('vocabulary', updated).catch(() => {});
       return updated;
     });
+
+    if (SupabaseService.isConfigured() && resetItems.length > 0) {
+      SupabaseService.saveVocabularyBatch(resetItems).catch(() => {});
+    }
 
     try {
       await safeFetchWithTimeout(
@@ -1513,6 +1549,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       idbSet('chat_history', next).catch(() => {});
       return next;
     });
+    if (SupabaseService.isConfigured()) {
+      SupabaseService.saveChatConversation(conv).catch(() => {});
+    }
   };
 
   const deleteChatConversation = (chatId: string) => {
@@ -1658,6 +1697,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         progressRecords: progressLogs,
         journalEntries,
         notifications,
+        chatConversations: chatHistory,
       });
       return res;
     } catch (e: any) {
@@ -1991,25 +2031,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Ensure state is deduplicated on boot
-  useEffect(() => {
-    setVocabulary((prev) => cleanDeduplicateVocab(prev));
-    setGrammar((prev) => cleanDeduplicateGrammar(prev));
-  }, []);
-
-  // 1. On Mount (When Safari, Chrome or PWA on iPhone opens): Sync Cloud Store & Supabase
+  // 1. On Mount: Đồng bộ song song Cloud Server & Supabase để giảm một nửa thời gian tải dữ liệu khởi động
   useEffect(() => {
     const handleInitialSync = async () => {
-      await syncWithCloudServer(false);
-      hasInitialServerSyncedRef.current = true;
+      const tasks: Promise<any>[] = [syncWithCloudServer(false)];
       if (SupabaseService.isConfigured()) {
-        await importFromSupabase(true);
+        lastSupabasePullRef.current = Date.now();
+        tasks.push(importFromSupabase(true));
       }
+      await Promise.allSettled(tasks);
+      hasInitialServerSyncedRef.current = true;
     };
     handleInitialSync();
   }, []);
 
-  // 2. Real-time background polling for cloud server changes (status checked every 8s) and offline sync queue drainage
+  // 2. Real-time background polling for cloud server changes (every 30s) and offline sync queue drainage
   useEffect(() => {
     const drainQueue = async () => {
       if (navigator.onLine && SupabaseService.isConfigured()) {
@@ -2018,14 +2054,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     const interval = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
       syncWithCloudServer(true);
       drainQueue();
-    }, 8000);
+    }, 30000);
 
     const handleOnlineOrFocus = () => {
       drainQueue();
       syncWithCloudServer(true);
-      if (SupabaseService.isConfigured()) {
+      // Throttle kéo Supabase tối đa 60 giây/lần để tránh focus + visibilitychange bắn kép gây đơ mạng
+      const now = Date.now();
+      if (SupabaseService.isConfigured() && now - lastSupabasePullRef.current > 60000) {
+        lastSupabasePullRef.current = now;
         importFromSupabase(true);
       }
     };
@@ -2047,7 +2087,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
-  // 3. Fast Auto-Save to Cloud Server & Supabase whenever any state updates (guarded against initial boot overwrite & server echo loop)
+  // 3. Auto-Save to Cloud Server whenever state updates (Supabase đã được lưu tức thì theo từng thao tác CRUD nên KHÔNG push lại toàn bộ 10 bảng ở đây)
   useEffect(() => {
     if (!hasInitialServerSyncedRef.current) return;
     if (isImportingRef.current) return;
@@ -2057,10 +2097,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (isImportingRef.current) return;
       if (isApplyingServerStoreRef.current) return;
       pushToCloudServer();
-      if (SupabaseService.isConfigured()) {
-        exportToSupabase();
-      }
-    }, 1200);
+    }, 2500);
     return () => clearTimeout(timer);
   }, [
     vocabulary,

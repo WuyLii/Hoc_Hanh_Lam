@@ -1,9 +1,9 @@
 {
-  "src/services/dictionaryService.ts": "b8457e53b6d7bdff560fdcb15e5db7ee079888c1686bc0bce88e4979c318367c",
-  "src/components/DictionaryView.tsx": "77fcb3952e9df38faeb7e65ea65e7afc1c2b1c20d9f9c73caa4843e60e67a204",
-  "src/components/OcrScannerModal.tsx": "bfd9f25f1fb6733b68bf373af0e355631d841903a5d5585e6cb1fe3e38fd5249",
-  "src/components/TextbookExtractorModal.tsx": "a16fa435c1549ec8fda44f122f2dfe91d51be69f9b05b26682c3a572767a1a8c",
-  "src/components/VocabularyManager.tsx": "095355a9daba14c603b0336481eae5e23e4215fb70554f94e3b4982a33b767f2",
+  "src/services/dictionaryService.ts": "85e33d8e54cef0a0304f07fc75a8ffe30a348f0d6fef4e1cee4d0cdc89b522ab",
+  "src/components/DictionaryView.tsx": "99bd8495831d79cc85a06ec9eb0af8212b46f8f2208d8937417cece0c5616df6",
+  "src/components/OcrScannerModal.tsx": "ffa32019c140d9bd1290bc8df9dfc34c764ed783e08c034c1cff0aaed85ed70a",
+  "src/components/TextbookExtractorModal.tsx": "a8a8682180d37f36e8cc5cb5ed1b8d282f2eb0696415f8acbb150f570db98d20",
+  "src/components/VocabularyManager.tsx": "b503eff9bd90c26804e6f554a287ac96ad21bc84b57571513576d185e4e537e7",
   "src/components/MockTestView.tsx": "1e566031e31a4bd4ad7becfa332aba224eeabc05c798a208448d54498e214e6f",
   "src/components/Navbar.tsx": "f25848792352315400f543327100775ef98fde39f683cdc58119706f055b8932",
   "src/components/Dashboard.tsx": "3215df2c37970824007ce302d737596e489b359bc987f0b2062f67bdbe450ed3",
@@ -27,5 +27,5 @@
   "src/services/supabaseService.ts": "402ee1cc5fe43081367a18ab663cc3213aaebad1ff19ad306bf5af9a5befd92f",
   "src/server/sheetsHelper.ts": "2f627fc84510095d210b393b73b0af9c56125900c5e964a994a92f23a853c3d0",
   "src/components/GeminiDualKeySettings.tsx": "221e3723709a985e40a1d449398d66fa6c090e37b623f241dff32a5b035d9b8a",
-  "src/server/geminiHandlers.ts": "2e29b8fc0efbcfdcfd23d0ab0f9d9243956c5438552d7060d0f27bff354d0e8f"
+  "src/server/geminiHandlers.ts": "46444cbbd4c1fb254e0a830adb603556007cea4ce020ace01ec645672d7317cc"
 }

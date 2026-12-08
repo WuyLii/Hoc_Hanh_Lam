@@ -39,6 +39,14 @@ import { executeClientAction, VALID_GAME_MODES } from '../agent/actionRegistry';
 
 interface ExtendedChatMessage extends ChatMessage {
   actions?: AgentAction[];
+  attached_file_name?: string;
+}
+
+interface AttachedChatFile {
+  data: string;
+  mimeType: string;
+  name: string;
+  isImage: boolean;
 }
 
 export const AiChatboxView: React.FC = () => {
@@ -128,7 +136,7 @@ export const AiChatboxView: React.FC = () => {
   const [messages, setMessages] = useState<ExtendedChatMessage[]>([defaultWelcomeMsg]);
   const [inputText, setInputText] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [attachedImageBase64, setAttachedImageBase64] = useState<string | null>(null);
+  const [attachedFile, setAttachedFile] = useState<AttachedChatFile | null>(null);
   const [savedWordsMap, setSavedWordsMap] = useState<Record<string, boolean>>({});
   const [imageError, setImageError] = useState<string | null>(null);
   const [executingActionId, setExecutingActionId] = useState<string | null>(null);
@@ -162,21 +170,26 @@ export const AiChatboxView: React.FC = () => {
     if (e) e.preventDefault();
     const messageToSend = overrideText !== undefined ? overrideText : inputText;
 
-    if ((!messageToSend.trim() && !attachedImageBase64) || isLoading) return;
+    if ((!messageToSend.trim() && !attachedFile) || isLoading) return;
 
+    const currentAttachment = attachedFile;
     const userMsg: ExtendedChatMessage = {
       id: `msg_${Date.now()}`,
       sender: 'user',
-      text: messageToSend.trim(),
+      text:
+        messageToSend.trim() ||
+        (currentAttachment && !currentAttachment.isImage
+          ? `Hãy đọc và phân tích chi tiết tệp đính kèm: ${currentAttachment.name}`
+          : ''),
       timestamp: new Date().toISOString(),
-      image_url: attachedImageBase64 || undefined,
+      image_url: currentAttachment?.isImage ? currentAttachment.data : undefined,
+      attached_file_name: currentAttachment && !currentAttachment.isImage ? currentAttachment.name : undefined,
     };
 
     const updatedMessages = [...messages, userMsg];
     setMessages(updatedMessages);
     setInputText('');
-    const currentImg = attachedImageBase64;
-    setAttachedImageBase64(null);
+    setAttachedFile(null);
     setImageError(null);
     setIsLoading(true);
 
@@ -203,61 +216,166 @@ export const AiChatboxView: React.FC = () => {
       availableLevels: ['A1 - Sơ cấp', 'A2 - Sơ cấp', 'B1 - Trung cấp', 'B2 - Trung cấp', 'C1 - Cao cấp', 'C2 - Thành thạo'],
     };
 
+    const recentHistoryPayload = updatedMessages.slice(-10).map((m, idx, arr) => ({
+      role: m.sender === 'user' ? 'user' : 'model',
+      content: m.text,
+      image_url: idx === arr.length - 1 ? m.image_url : undefined,
+    }));
+
+    const aiMsgId = `msg_ai_${Date.now()}`;
+
     try {
       let data: any = null;
+      let shouldFallbackToLegacyChat = !tutorAgentEnabled;
+      let streamedBubbleInserted = false;
 
-      // NẾU CỜ BẬT: Thử gọi route nâng cấp /api/tutor/agent
+      // NẾU CỜ BẬT: Ưu tiên gọi luồng Streaming thời gian thực /api/tutor/agent/stream (hiển thị chữ sau ~300-500ms)
       if (tutorAgentEnabled) {
+        let shouldFallbackToNonStreamAgent = false;
+
         try {
-          const response = await fetch('/api/tutor/agent', {
+          const streamRes = await fetch('/api/tutor/agent/stream', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               language: currentLanguage,
               message: userMsg.text,
-              imageBase64: currentImg,
+              imageBase64: currentAttachment?.isImage ? currentAttachment.data : null,
+              fileBase64: currentAttachment && !currentAttachment.isImage ? currentAttachment.data : null,
+              fileMime: currentAttachment && !currentAttachment.isImage ? currentAttachment.mimeType : null,
+              fileName: currentAttachment && !currentAttachment.isImage ? currentAttachment.name : null,
               responseLength,
               turn: userMessageCount - 1,
               appContext: appContextSummary,
-              messages: updatedMessages.map((m) => ({
-                role: m.sender === 'user' ? 'user' : 'model',
-                content: m.text,
-                image_url: m.image_url,
-              })),
+              messages: recentHistoryPayload,
             }),
           });
 
-          if (response.ok) {
-            const respText = await response.text();
-            if (!respText.trim().startsWith('<')) {
-              try {
-                data = JSON.parse(respText);
-              } catch {}
+          const contentType = streamRes.headers.get('content-type') || '';
+          if (streamRes.ok && streamRes.body && contentType.includes('text/event-stream')) {
+            const reader = streamRes.body.getReader();
+            const decoder = new TextDecoder();
+            let sseBuffer = '';
+            let streamedText = '';
+
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              sseBuffer += decoder.decode(value, { stream: true });
+
+              const parts = sseBuffer.split('\n\n');
+              sseBuffer = parts.pop() || '';
+
+              for (const part of parts) {
+                const line = part.trim();
+                if (!line.startsWith('data:')) continue;
+                const payloadStr = line.slice(5).trim();
+                if (!payloadStr) continue;
+
+                let evt: any = null;
+                try {
+                  evt = JSON.parse(payloadStr);
+                } catch {
+                  continue;
+                }
+
+                if (evt.type === 'chunk' && evt.text) {
+                  streamedText += evt.text;
+                  streamedBubbleInserted = true;
+                  const liveMsg: ExtendedChatMessage = {
+                    id: aiMsgId,
+                    sender: 'ai',
+                    text: streamedText,
+                    timestamp: new Date().toISOString(),
+                  };
+                  setMessages([...updatedMessages, liveMsg]);
+                } else if (evt.type === 'done' && evt.data) {
+                  data = evt.data;
+                } else if (evt.type === 'error') {
+                  throw new Error(evt.error || 'Không thể kết nối với Gia sư AI.');
+                }
+              }
             }
+          } else if (streamRes.status === 404) {
+            shouldFallbackToNonStreamAgent = true;
           } else {
-            console.warn('[AiChatboxView] Route /api/tutor/agent không phản hồi tốt, tự động lùi về /api/gemini/chat cũ');
+            shouldFallbackToNonStreamAgent = true;
           }
-        } catch (subErr) {
-          console.warn('[AiChatboxView] Lỗi kết nối /api/tutor/agent, tự động chuyển về fallback:', subErr);
+        } catch (streamErr: any) {
+          if (streamedBubbleInserted) {
+            throw streamErr;
+          }
+          if (streamErr?.message && !streamErr.message.includes('Failed to fetch') && !streamErr.message.includes('404')) {
+            throw streamErr;
+          }
+          shouldFallbackToNonStreamAgent = true;
+        }
+
+        // Dự phòng gọi /api/tutor/agent không stream (ví dụ trên môi trường không hỗ trợ SSE)
+        if (!data && shouldFallbackToNonStreamAgent) {
+          try {
+            const response = await fetch('/api/tutor/agent', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                language: currentLanguage,
+                message: userMsg.text,
+                imageBase64: currentAttachment?.isImage ? currentAttachment.data : null,
+                fileBase64: currentAttachment && !currentAttachment.isImage ? currentAttachment.data : null,
+                fileMime: currentAttachment && !currentAttachment.isImage ? currentAttachment.mimeType : null,
+                fileName: currentAttachment && !currentAttachment.isImage ? currentAttachment.name : null,
+                responseLength,
+                turn: userMessageCount - 1,
+                appContext: appContextSummary,
+                messages: recentHistoryPayload,
+              }),
+            });
+
+            const respText = await response.text();
+            if (response.ok) {
+              if (!respText.trim().startsWith('<')) {
+                try {
+                  data = JSON.parse(respText);
+                } catch {
+                  shouldFallbackToLegacyChat = true;
+                }
+              } else {
+                shouldFallbackToLegacyChat = true;
+              }
+            } else if (response.status === 404) {
+              shouldFallbackToLegacyChat = true;
+            } else {
+              let parsedErr: any = {};
+              try {
+                parsedErr = JSON.parse(respText);
+              } catch {}
+              throw new Error(parsedErr.error || 'Không thể kết nối với Gia sư AI.');
+            }
+          } catch (subErr: any) {
+            if (subErr?.message && !subErr.message.includes('Failed to fetch')) {
+              throw subErr;
+            }
+            console.warn('[AiChatboxView] Lỗi kết nối /api/tutor/agent, tự động chuyển về fallback:', subErr);
+            shouldFallbackToLegacyChat = true;
+          }
         }
       }
 
-      // NẾU CỜ TẮT HOẶC ROUTE MỚI LỖI: Tự động lùi về /api/gemini/chat cũ, người dùng không thấy gián đoạn
-      if (!data) {
+      // NẾU CỜ TẮT HOẶC ROUTE MỚI KHÔNG TỒN TẠI (404): Lùi về /api/gemini/chat cũ
+      if (!data && shouldFallbackToLegacyChat) {
         const fallbackRes = await fetch('/api/gemini/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             language: currentLanguage,
             message: userMsg.text,
-            imageBase64: currentImg,
+            imageBase64: currentAttachment?.isImage ? currentAttachment.data : null,
+            fileBase64: currentAttachment && !currentAttachment.isImage ? currentAttachment.data : null,
+            fileMime: currentAttachment && !currentAttachment.isImage ? currentAttachment.mimeType : null,
+            fileName: currentAttachment && !currentAttachment.isImage ? currentAttachment.name : null,
             responseLength,
             turn: userMessageCount - 1,
-            messages: updatedMessages.map((m) => ({
-              role: m.sender === 'user' ? 'user' : 'model',
-              content: m.text,
-              image_url: m.image_url,
-            })),
+            messages: recentHistoryPayload,
           }),
         });
 
@@ -280,13 +398,13 @@ export const AiChatboxView: React.FC = () => {
       }
 
       const aiReply: ExtendedChatMessage = {
-        id: `msg_ai_${Date.now()}`,
+        id: aiMsgId,
         sender: 'ai',
-        text: data.reply || 'Gia sư AI đã ghi nhận. Bạn có muốn hỏi thêm gì không?',
+        text: data?.reply || 'Gia sư AI đã ghi nhận. Bạn có muốn hỏi thêm gì không?',
         timestamp: new Date().toISOString(),
-        tutor_info: data.tutorInfo,
-        suggested_words: data.suggestedWords || [],
-        actions: data.actions || [],
+        tutor_info: data?.tutorInfo,
+        suggested_words: data?.suggestedWords || [],
+        actions: data?.actions || [],
       };
 
       const finalMessages = [...updatedMessages, aiReply];
@@ -316,22 +434,65 @@ export const AiChatboxView: React.FC = () => {
     }
   };
 
-  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.type.startsWith('image/')) {
-      setImageError('Vui lòng chọn tập tin hình ảnh (PNG, JPG, WEBP).');
+    const lower = file.name.toLowerCase();
+    const isImage = file.type.startsWith('image/');
+    const isSupportedDoc =
+      lower.endsWith('.docx') ||
+      lower.endsWith('.pdf') ||
+      lower.endsWith('.txt') ||
+      lower.endsWith('.md') ||
+      lower.endsWith('.csv') ||
+      file.type === 'application/pdf' ||
+      file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+      file.type.startsWith('text/');
+
+    if (!isImage && !isSupportedDoc) {
+      setImageError('Vui lòng chọn tệp Word (.docx), PDF, TXT/CSV hoặc hình ảnh (PNG, JPG, WEBP).');
+      if (e.target) e.target.value = '';
       return;
     }
 
     setImageError(null);
     try {
-      const compressedBase64 = await compressImageForAI(file, 1280, 0.75);
-      setAttachedImageBase64(compressedBase64);
+      if (isImage) {
+        const compressedBase64 = await compressImageForAI(file, 1800, 0.88);
+        setAttachedFile({
+          data: compressedBase64,
+          mimeType: 'image/jpeg',
+          name: file.name,
+          isImage: true,
+        });
+      } else {
+        let mimeType = file.type;
+        if (!mimeType) {
+          if (lower.endsWith('.docx')) {
+            mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+          } else if (lower.endsWith('.pdf')) {
+            mimeType = 'application/pdf';
+          } else {
+            mimeType = 'text/plain';
+          }
+        }
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result as string);
+          reader.onerror = () => reject(new Error('Không thể đọc tệp đính kèm.'));
+          reader.readAsDataURL(file);
+        });
+        setAttachedFile({
+          data: dataUrl,
+          mimeType,
+          name: file.name,
+          isImage: false,
+        });
+      }
     } catch (err) {
-      console.error('Lỗi khi nén ảnh:', err);
-      setImageError('Lỗi khi nén và xử lý ảnh. Vui lòng thử lại.');
+      console.error('Lỗi khi đọc tệp đính kèm:', err);
+      setImageError('Lỗi khi xử lý tệp đính kèm. Vui lòng thử lại.');
     } finally {
       if (e.target) e.target.value = '';
     }
@@ -590,7 +751,7 @@ export const AiChatboxView: React.FC = () => {
                       : 'bg-[#1A1A1A] text-[#F9F7F2]'
                   }`}
                 >
-                  {/* Attached Image preview in message */}
+                  {/* Attached Image or Document preview in message */}
                   {msg.image_url && (
                     <div className="mb-3 border border-[#1A1A1A] bg-stone-100 p-1">
                       <img
@@ -598,6 +759,12 @@ export const AiChatboxView: React.FC = () => {
                         alt="Hình ảnh đính kèm"
                         className="max-h-72 object-contain mx-auto"
                       />
+                    </div>
+                  )}
+                  {msg.attached_file_name && (
+                    <div className="mb-2 inline-flex items-center gap-2 px-2.5 py-1.5 border border-amber-300 bg-amber-50 text-[#1A1A1A] text-xs font-mono font-bold">
+                      <FileText className="w-3.5 h-3.5 text-amber-800 shrink-0" />
+                      <span className="truncate max-w-xs">{msg.attached_file_name}</span>
                     </div>
                   )}
 
@@ -868,27 +1035,43 @@ export const AiChatboxView: React.FC = () => {
             ))}
           </div>
 
-          {/* Attached Image Bar */}
-          {attachedImageBase64 && (
+          {/* Attached File / Image Bar */}
+          {attachedFile && (
             <div className="flex items-center gap-3 p-2 border border-[#1A1A1A] bg-[#F9F7F2]">
-              <img
-                src={attachedImageBase64}
-                alt="Ảnh đính kèm"
-                className="w-14 h-14 object-cover border border-[#1A1A1A]"
-              />
-              <div className="flex-1">
-                <p className="font-mono text-xs font-bold text-[#1A1A1A] flex items-center gap-1">
-                  <FileText className="w-3.5 h-3.5" />
-                  <span>Đã đính kèm ảnh (Chế độ OCR / Đọc ảnh AI)</span>
+              {attachedFile.isImage ? (
+                <img
+                  src={attachedFile.data}
+                  alt={attachedFile.name}
+                  className="w-14 h-14 object-cover border border-[#1A1A1A]"
+                />
+              ) : (
+                <div className="w-14 h-14 border border-[#1A1A1A] bg-amber-100 flex flex-col items-center justify-center shrink-0">
+                  <FileText className="w-5 h-5 text-amber-900" />
+                  <span className="text-[9px] font-mono font-bold uppercase text-amber-950">
+                    {(attachedFile.name.split('.').pop() || 'DOC').toUpperCase()}
+                  </span>
+                </div>
+              )}
+              <div className="flex-1 min-w-0">
+                <p className="font-mono text-xs font-bold text-[#1A1A1A] flex items-center gap-1 truncate">
+                  <FileText className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {attachedFile.isImage
+                      ? `Đã đính kèm ảnh: ${attachedFile.name}`
+                      : `Đã đính kèm tài liệu: ${attachedFile.name}`}
+                  </span>
                 </p>
                 <p className="text-[10px] font-mono text-stone-600">
-                  AI sẽ tự động quét toàn bộ chữ trong ảnh và giải thích chi tiết.
+                  {attachedFile.isImage
+                    ? 'AI sẽ đọc nguyên văn chữ trong ảnh với độ chính xác cao và giải thích chi tiết.'
+                    : 'AI sẽ đọc toàn bộ nội dung văn bản, bảng biểu & ảnh nhúng trong tệp để hỗ trợ bạn.'}
                 </p>
               </div>
               <button
-                onClick={() => setAttachedImageBase64(null)}
+                type="button"
+                onClick={() => setAttachedFile(null)}
                 className="p-1 border border-[#1A1A1A] bg-white hover:bg-red-600 hover:text-white transition"
-                title="Hủy chọn ảnh"
+                title="Hủy tệp đính kèm"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -899,8 +1082,8 @@ export const AiChatboxView: React.FC = () => {
             <input
               type="file"
               ref={fileInputRef}
-              onChange={handleImageUpload}
-              accept="image/*"
+              onChange={handleFileUpload}
+              accept="image/*,.docx,.pdf,.txt,.md,.csv,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
               className="hidden"
             />
 
@@ -908,14 +1091,14 @@ export const AiChatboxView: React.FC = () => {
               type="button"
               onClick={() => fileInputRef.current?.click()}
               className="p-3 border-2 border-[#1A1A1A] bg-[#F9F7F2] hover:bg-[#1A1A1A] hover:text-white transition flex items-center justify-center shrink-0"
-              title="Tải ảnh sách giáo khoa, bài tập để AI đọc OCR"
+              title="Đính kèm file Word (.docx), PDF, TXT hoặc ảnh chụp để Gia sư AI đọc"
             >
               <ImageIcon className="w-4 h-4" />
             </button>
 
             <input
               type="text"
-              placeholder={`Hỏi Gia sư AI (Ví dụ: "Dịch câu này...", "Mở game flashcard", "Thêm từ 사과 nghĩa là táo")...`}
+              placeholder={`Hỏi Gia sư AI hoặc tải file .docx / PDF / ảnh lên để AI đọc & giải thích...`}
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
               className="flex-1 px-4 py-3 bg-[#F9F7F2] border-2 border-[#1A1A1A] text-[#1A1A1A] text-xs sm:text-sm font-serif focus:bg-white focus:outline-none"
@@ -923,7 +1106,7 @@ export const AiChatboxView: React.FC = () => {
 
             <button
               type="submit"
-              disabled={isLoading || (!inputText.trim() && !attachedImageBase64)}
+              disabled={isLoading || (!inputText.trim() && !attachedFile)}
               className="px-5 py-3 border-2 border-[#1A1A1A] bg-[#1A1A1A] text-[#F9F7F2] hover:bg-stone-800 disabled:opacity-50 transition flex items-center justify-center shrink-0 font-mono font-bold text-xs gap-1.5"
             >
               <Send className="w-4 h-4" />

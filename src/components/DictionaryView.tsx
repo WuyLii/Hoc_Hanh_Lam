@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useDeferredValue } from 'react';
 import { useApp } from '../context/AppContext';
 import { LANGUAGES, LanguageCode, DictionaryResult, DictionaryHistoryItem, VocabularyItem } from '../types';
 import {
   lookupDictionaryApi,
+  getCachedDictionaryResult,
   getDictionaryHistory,
   syncDictionaryHistoryFromSupabase,
   saveDictionaryHistory,
@@ -105,16 +106,18 @@ export const DictionaryView: React.FC = () => {
     return history.filter((h) => h.language === currentLanguage && h.isStarred);
   }, [history, currentLanguage]);
 
-  // Check if current search word exists in user's vocabulary
+  const deferredQuery = useDeferredValue(query);
+
+  // Check if current search word exists in user's vocabulary (chỉ quét khi đang mở dropdown gợi ý, dùng deferredQuery để gõ phím 0ms lag)
   const matchedLocalVocabs = useMemo(() => {
-    if (!query.trim()) return [];
+    if (!showSuggestions || !deferredQuery.trim()) return [];
     return currentLangVocabulary
-      .map((item) => ({ item, match: matchVocabulary(item, query, 'both') }))
+      .map((item) => ({ item, match: matchVocabulary(item, deferredQuery, 'both') }))
       .filter(({ match }) => match.matches && match.score >= 500)
       .sort((a, b) => b.match.score - a.match.score)
       .map(({ item }) => item)
       .slice(0, 6);
-  }, [query, currentLangVocabulary]);
+  }, [deferredQuery, showSuggestions, currentLangVocabulary]);
 
   // Gợi ý những từ tìm thấy trong kho từ vựng của người dùng
   // CHỈ HIỂN THỊ KHI ĐÃ TÌM KIẾM (khi nào tìm từ thì mới hiện lên, chưa tìm từ thì ẩn đi)
@@ -233,6 +236,25 @@ export const DictionaryView: React.FC = () => {
           language: currentLanguage,
         });
         setHistory(updated);
+        return;
+      }
+    }
+
+    // Kiểm tra bộ nhớ đệm RAM 0ms ngay lập tức trước khi bật spinner
+    if (!forceRefresh) {
+      const instantCached = getCachedDictionaryResult(term, currentLanguage);
+      if (instantCached) {
+        setLoading(false);
+        setResult(instantCached);
+        if (instantCached.word) {
+          const updated = saveDictionaryHistory({
+            query: term,
+            word: instantCached.word,
+            meaning: instantCached.primaryMeaning || '',
+            language: currentLanguage,
+          });
+          setHistory(updated);
+        }
         return;
       }
     }

@@ -165,8 +165,25 @@ export const DuplicateVocabModal: React.FC<DuplicateVocabModalProps> = ({
     setSelectedForDeletion(new Set());
   };
 
-  // Toggle single item selection
+  // Toggle single item selection (strictly guarantees at least 1 copy remains in each duplicate group)
   const handleToggleItem = (wordId: string) => {
+    const ownerGroup = duplicateGroups.find((g) => g.items.some((it) => it.word_id === wordId));
+
+    if (!selectedForDeletion.has(wordId) && ownerGroup) {
+      const selectedCountInGroup = ownerGroup.items.filter((it) =>
+        selectedForDeletion.has(it.word_id)
+      ).length;
+
+      if (selectedCountInGroup + 1 >= ownerGroup.items.length) {
+        setNotification({
+          type: 'error',
+          text: `Cần giữ lại ít nhất 1 bản sao cho từ "${ownerGroup.wordDisplay}" trong cơ sở dữ liệu (chỉ được xóa các bản sao trùng lặp).`,
+        });
+        return;
+      }
+    }
+
+    setNotification(null);
     setSelectedForDeletion((prev) => {
       const next = new Set(prev);
       if (next.has(wordId)) {
@@ -197,17 +214,35 @@ export const DuplicateVocabModal: React.FC<DuplicateVocabModalProps> = ({
     });
   };
 
-  // Perform deletion of selected items
+  // Perform deletion of selected duplicate copies (always preserves at least 1 copy per group)
   const handleExecuteDeleteSelected = async () => {
     if (selectedForDeletion.size === 0) return;
+
+    // Safeguard: never delete all copies of any duplicate group
+    const safeIdsToDelete: string[] = [];
+    duplicateGroups.forEach((group) => {
+      const markedInGroup = group.items.filter((it) => selectedForDeletion.has(it.word_id));
+      if (markedInGroup.length === 0) return;
+      const maxDeletable = Math.max(0, group.items.length - 1);
+      markedInGroup.slice(0, maxDeletable).forEach((it) => safeIdsToDelete.push(it.word_id));
+    });
+
+    if (safeIdsToDelete.length === 0) {
+      setNotification({
+        type: 'error',
+        text: 'Không có bản sao trùng lặp hợp lệ nào để xóa (mỗi từ phải giữ lại ít nhất 1 bản sao).',
+      });
+      setConfirmPending(null);
+      return;
+    }
+
     setIsProcessing(true);
     setNotification(null);
     try {
-      const idsToDelete = Array.from(selectedForDeletion);
-      await onDeleteWords(idsToDelete);
+      await onDeleteWords(safeIdsToDelete);
       setNotification({
         type: 'success',
-        text: `Đã dọn dẹp và xóa vĩnh viễn ${idsToDelete.length} từ trùng lặp khỏi bộ nhớ, Máy chủ và Supabase Cloud!`,
+        text: `Đã dọn dẹp và xóa ${safeIdsToDelete.length} bản sao trùng lặp (luôn giữ lại 1 bản gốc cho mỗi từ trong cơ sở dữ liệu)!`,
       });
       setSelectedForDeletion(new Set());
       setConfirmPending(null);

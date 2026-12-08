@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import dotenv from 'dotenv';
 import { findBestVocabularyMatch } from '../utils/searchHelper.ts';
+import { parseDocumentForGemini, chunkDocumentText } from './documentParser.ts';
 dotenv.config();
 
 // =========================================================================
@@ -84,14 +85,99 @@ export function getAvailableApiKeys(options?: {
   return keys;
 }
 
+const genAIClientCache = new Map<string, GoogleGenAI>();
+
 export function createGenAIInstance(apiKey: string): GoogleGenAI {
-  return new GoogleGenAI({
+  const existing = genAIClientCache.get(apiKey);
+  if (existing) return existing;
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
+  });
+  genAIClientCache.set(apiKey, client);
+  return client;
+}
+
+// =========================================================================
+// BỘ TỐI ƯU TỐC ĐỘ GỌI AI: CIRCUIT BREAKER, TIMEOUT & CHUẨN HÓA CONFIG
+// =========================================================================
+const unhealthyModelUntil = new Map<string, number>();
+
+function isModelCoolingDown(keyId: string, model: string): boolean {
+  const until = unhealthyModelUntil.get(`${keyId}:${model}`);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    unhealthyModelUntil.delete(`${keyId}:${model}`);
+    return false;
+  }
+  return true;
+}
+
+function markModelUnhealthy(keyId: string, model: string, err: any) {
+  const msg = String(err?.message || err || '');
+  // 404 model not found -> cool down 10 minutes
+  if (msg.includes('404') || msg.includes('NOT_FOUND') || msg.includes('not found')) {
+    unhealthyModelUntil.set(`${keyId}:${model}`, Date.now() + 10 * 60 * 1000);
+  } else if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota') || msg.includes('503') || msg.includes('UNAVAILABLE')) {
+    // Rate limit or transient overload -> cool down 25 seconds
+    unhealthyModelUntil.set(`${keyId}:${model}`, Date.now() + 25 * 1000);
+  }
+}
+
+/**
+ * Chuẩn hóa config tương thích tuyệt đối với từng dòng model Gemini 3 / Gemini 4
+ * để tránh lỗi 400 (thinkingBudget / deprecated sampling params) và đạt độ trễ thấp nhất.
+ */
+function buildFastModelConfig(model: string, baseConfig?: any, highAccuracyMode = false): any {
+  const cfg: any = { ...(baseConfig || {}) };
+
+  // Xóa tham số thinkingBudget không hợp lệ trên Gemini 3 & Gemini 4
+  if (cfg.thinkingConfig && 'thinkingBudget' in cfg.thinkingConfig) {
+    const { thinkingBudget: _removed, ...restThinking } = cfg.thinkingConfig;
+    cfg.thinkingConfig = restThinking;
+  }
+
+  if (model === 'gemini-3.1-flash-lite') {
+    cfg.thinkingConfig = {
+      thinkingLevel: highAccuracyMode ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+    };
+  } else if (model.startsWith('gemini-4-')) {
+    // Gemini 4 series: LOW cho tốc độ tối đa, MEDIUM cho đọc tài liệu/OCR chuẩn xác cao; KHÔNG truyền temperature/topP/topK/candidateCount
+    cfg.thinkingConfig = {
+      thinkingLevel: highAccuracyMode ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+    };
+    delete cfg.temperature;
+    delete cfg.topP;
+    delete cfg.topK;
+    delete cfg.candidateCount;
+  } else if (model.startsWith('gemini-3')) {
+    cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+  } else {
+    delete cfg.thinkingConfig;
+  }
+
+  return cfg;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timeout (${timeoutMs}ms) khi gọi ${label}`));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
   });
 }
 
@@ -216,9 +302,9 @@ export async function executeWithDualKeyFailover<T>(
       const errMsg = err?.message || String(err);
       console.warn(`[DUAL-KEY EXECUTION] Lỗi khi gọi bằng ${item.name} (${item.masked}):`, errMsg);
 
-      // Nếu còn key dự phòng, chờ 200ms rồi lập tức thử key tiếp theo
+      // Nếu còn key dự phòng, lập tức thử key tiếp theo (không chờ thừa)
       if (i < keySequence.length - 1) {
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, 40));
       }
     }
   }
@@ -248,22 +334,13 @@ export const DEDICATED_TUTOR_MODELS: DedicatedModelConfig[] = [
     id: 'tutor-1',
     name: 'Gia sư AI 1 (Gemini 3.1 Flash Lite Siêu Tốc)',
     model: 'gemini-3.1-flash-lite',
-    fallbackModel: 'gemini-3.8-flash',
-    description: 'Chuyên gia Phân tích Sư phạm Ngôn ngữ Chuyên sâu & Phản hồi Tốc độ cao',
+    description: 'Chuyên gia Phân tích Sư phạm Ngôn ngữ & Phản hồi Tốc độ tối đa',
   },
   {
     id: 'tutor-2',
-    name: 'Gia sư AI 2 (Gemini 3.8 Flash Flagship)',
-    model: 'gemini-3.8-flash',
-    fallbackModel: 'gemini-flash-latest',
+    name: 'Gia sư AI 2 (Gemini 4 Hydrogen Tốc Độ Cao)',
+    model: 'gemini-4-hydrogen',
     description: 'Chuyên gia Logic Ngữ nghĩa Sâu sắc & Đối chiếu Đa Ngữ Tốc độ cao',
-  },
-  {
-    id: 'tutor-backup',
-    name: 'Gia sư AI Dự phòng (Gemini Flash Latest)',
-    model: 'gemini-flash-latest',
-    fallbackModel: 'gemini-3.1-flash-lite',
-    description: 'Dự phòng siêu tốc độ cao và ổn định',
   },
 ];
 
@@ -276,28 +353,38 @@ export async function callGeminiTutorAlternating(
   requestedTurn?: number
 ) {
   const currentTurn = typeof requestedTurn === 'number' ? requestedTurn : globalTutorTurnCounter++;
-  const isTurn0 = currentTurn % 2 === 0;
-
-  // Lượt chẵn: Gia sư AI 1 -> Gia sư AI 2 -> Dự phòng
-  // Lượt lẻ: Gia sư AI 2 -> Gia sư AI 1 -> Dự phòng
-  const tutorSequence = isTurn0
-    ? [DEDICATED_TUTOR_MODELS[0], DEDICATED_TUTOR_MODELS[1], DEDICATED_TUTOR_MODELS[2]]
-    : [DEDICATED_TUTOR_MODELS[1], DEDICATED_TUTOR_MODELS[0], DEDICATED_TUTOR_MODELS[2]];
+  // Ưu tiên model siêu tốc gemini-3.1-flash-lite trước, dự phòng bằng gemini-4-hydrogen
+  // Không gọi lại cùng 1 model nhiều lần trong cùng 1 lượt để giảm tối đa độ trễ
+  const tutorSequence = [DEDICATED_TUTOR_MODELS[0], DEDICATED_TUTOR_MODELS[1]];
 
   const execution = await executeWithDualKeyFailover(
     options,
     `Tutor Turn ${currentTurn + 1}`,
     async (ai, keyInfo, keyIndex) => {
       let lastModelError: any = null;
+      const triedModels = new Set<string>();
 
-      for (const tutor of tutorSequence) {
-        // Thử model chính của gia sư
+      // Lọc model khỏe mạnh trước, nếu tất cả đang cooldown thì vẫn thử theo thứ tự
+      const healthyFirst = [
+        ...tutorSequence.filter((t) => !isModelCoolingDown(keyInfo.id, t.model)),
+        ...tutorSequence.filter((t) => isModelCoolingDown(keyInfo.id, t.model)),
+      ];
+
+      for (const tutor of healthyFirst) {
+        if (triedModels.has(tutor.model)) continue;
+        triedModels.add(tutor.model);
+
         try {
-          const res = await ai.models.generateContent({
-            model: tutor.model,
-            contents,
-            config,
-          });
+          const modelConfig = buildFastModelConfig(tutor.model, config);
+          const res = await withTimeout(
+            ai.models.generateContent({
+              model: tutor.model,
+              contents,
+              config: modelConfig,
+            }),
+            25000,
+            tutor.model
+          );
           if (res && res.text) {
             return {
               res,
@@ -313,32 +400,8 @@ export async function callGeminiTutorAlternating(
           }
         } catch (err: any) {
           lastModelError = err;
-          // Thử fallback model của riêng con AI đó
-          if (tutor.fallbackModel && tutor.fallbackModel !== tutor.model) {
-            try {
-              const resFallback = await ai.models.generateContent({
-                model: tutor.fallbackModel,
-                contents,
-                config,
-              });
-              if (resFallback && resFallback.text) {
-                return {
-                  res: resFallback,
-                  tutorInfo: {
-                    id: tutor.id,
-                    name: `${tutor.name} (Tương thích)`,
-                    model: tutor.fallbackModel,
-                    turn: currentTurn + 1,
-                    activeKeyName: keyInfo.name,
-                    activeKeyIndex: keyIndex,
-                  },
-                };
-              }
-            } catch (err2: any) {
-              lastModelError = err2;
-            }
-          }
-          await new Promise((resolve) => setTimeout(resolve, 150));
+          markModelUnhealthy(keyInfo.id, tutor.model, err);
+          console.warn(`[TUTOR AI] Model ${tutor.model} gặp lỗi, chuyển nhanh sang dự phòng:`, err?.message || err);
         }
       }
 
@@ -356,33 +419,112 @@ export async function callGeminiTutorAlternating(
   };
 }
 
+/**
+ * Phiên bản Streaming thời gian thực cho Gia sư AI:
+ * Chữ đầu tiên hiển thị sau ~300-500ms thay vì đợi toàn bộ câu trả lời hoàn tất.
+ */
+export async function callGeminiTutorAlternatingStream(
+  options: any,
+  contents: any,
+  config: any,
+  onChunk: (deltaText: string) => void,
+  requestedTurn?: number
+) {
+  const currentTurn = typeof requestedTurn === 'number' ? requestedTurn : globalTutorTurnCounter++;
+  const tutorSequence = [DEDICATED_TUTOR_MODELS[0], DEDICATED_TUTOR_MODELS[1]];
+
+  const execution = await executeWithDualKeyFailover(
+    options,
+    `Tutor Stream Turn ${currentTurn + 1}`,
+    async (ai, keyInfo, keyIndex) => {
+      let lastModelError: any = null;
+      const triedModels = new Set<string>();
+
+      const healthyFirst = [
+        ...tutorSequence.filter((t) => !isModelCoolingDown(keyInfo.id, t.model)),
+        ...tutorSequence.filter((t) => isModelCoolingDown(keyInfo.id, t.model)),
+      ];
+
+      for (const tutor of healthyFirst) {
+        if (triedModels.has(tutor.model)) continue;
+        triedModels.add(tutor.model);
+
+        let emittedAny = false;
+        try {
+          const modelConfig = buildFastModelConfig(tutor.model, config);
+          const stream = await withTimeout(
+            ai.models.generateContentStream({
+              model: tutor.model,
+              contents,
+              config: modelConfig,
+            }),
+            15000,
+            tutor.model
+          );
+
+          let fullText = '';
+          for await (const chunk of stream) {
+            const delta = chunk?.text || '';
+            if (delta) {
+              emittedAny = true;
+              fullText += delta;
+              onChunk(delta);
+            }
+          }
+
+          if (fullText) {
+            return {
+              text: fullText,
+              tutorInfo: {
+                id: tutor.id,
+                name: tutor.name,
+                model: tutor.model,
+                turn: currentTurn + 1,
+                activeKeyName: keyInfo.name,
+                activeKeyIndex: keyIndex,
+              },
+            };
+          }
+        } catch (err: any) {
+          lastModelError = err;
+          markModelUnhealthy(keyInfo.id, tutor.model, err);
+          console.warn(`[TUTOR AI STREAM] Model ${tutor.model} gặp lỗi:`, err?.message || err);
+          // Nếu đã phát một phần chữ ra client, không retry lặp lại để tránh trộn 2 câu trả lời
+          if (emittedAny) {
+            throw err;
+          }
+        }
+      }
+
+      throw lastModelError || new Error('Không thể kết nối với các mô hình Gia sư AI.');
+    }
+  );
+
+  return {
+    text: execution.result.text,
+    tutorInfo: {
+      ...execution.result.tutorInfo,
+      totalKeys: execution.totalKeys,
+      failedOver: execution.failedOver,
+    },
+  };
+}
+
 // =========================================================================
-// NHÓM 2: TRA TỪ ĐIỂN AI ĐỘC QUYỀN (DICTIONARY ONLY - ĐỘC QUYỀN TUYỆT ĐỐI)
-// 2 con AI cố định luân phiên phân tải & tự động dự phòng.
-// Đảm bảo >100 từ/ngày tra cứu học thuật sâu sắc mà không lo hết lượt.
-// Tuyệt đối KHÔNG BAO GIỜ được gọi bởi tính năng khác.
+// NHÓM 2: TRA TỪ ĐIỂN AI ĐỘC QUYỀN (DICTIONARY ONLY - TỐC ĐỘ TỐI ĐA)
 // =========================================================================
 export const DEDICATED_DICTIONARY_MODELS: DedicatedModelConfig[] = [
   {
     id: 'dict-ai-1',
-    name: 'Từ điển AI 1 (Gemini 3.1 Flash Lite Tốc độ cao)',
+    name: 'Từ điển AI 1 (Gemini 3.1 Flash Lite Siêu Tốc)',
     model: 'gemini-3.1-flash-lite',
-    fallbackModel: 'gemini-3.8-flash',
-    description: 'Chuyên gia Đại từ điển Học thuật, Tốc độ cao, IPA & Hán Việt',
+    description: 'Chuyên gia Đại từ điển Học thuật Siêu Tốc, IPA & Hán Việt',
   },
   {
     id: 'dict-ai-2',
-    name: 'Từ điển AI 2 (Gemini 3.8 Flash Flagship)',
-    model: 'gemini-3.8-flash',
-    fallbackModel: 'gemini-3.1-flash-lite',
+    name: 'Từ điển AI 2 (Gemini 4 Hydrogen Tốc Độ Cao)',
+    model: 'gemini-4-hydrogen',
     description: 'Chuyên gia Ngữ nghĩa sâu sắc, Đối chiếu Hán Việt & Dự phòng thông minh',
-  },
-  {
-    id: 'dict-ai-lite',
-    name: 'Từ điển AI 3 (Gemini Flash Latest)',
-    model: 'gemini-flash-latest',
-    fallbackModel: 'gemini-3.1-flash-lite',
-    description: 'Dự phòng siêu tốc độ cao và ổn định',
   },
 ];
 
@@ -394,31 +536,36 @@ export async function callGeminiDictionaryAlternating(
   config?: any
 ) {
   const currentTurn = globalDictionaryTurnCounter++;
-  const isTurn0 = currentTurn % 2 === 0;
-
-  // Lượt chẵn: Từ điển AI 1 -> Từ điển AI 2 -> Dự phòng
-  // Lượt lẻ: Từ điển AI 2 -> Từ điển AI 1 -> Dự phòng
-  const dictSequence = isTurn0
-    ? [DEDICATED_DICTIONARY_MODELS[0], DEDICATED_DICTIONARY_MODELS[1], DEDICATED_DICTIONARY_MODELS[2]]
-    : [DEDICATED_DICTIONARY_MODELS[1], DEDICATED_DICTIONARY_MODELS[0], DEDICATED_DICTIONARY_MODELS[2]];
+  // Luôn ưu tiên gemini-3.1-flash-lite (ThinkingLevel.MINIMAL) để đạt tốc độ tra cứu < 1.5s, dự phòng ngay bằng gemini-4-hydrogen
+  const dictSequence = [DEDICATED_DICTIONARY_MODELS[0], DEDICATED_DICTIONARY_MODELS[1]];
 
   const execution = await executeWithDualKeyFailover(
     options,
     `Dictionary Lookup ${currentTurn + 1}`,
     async (ai, keyInfo, keyIndex) => {
       let lastError: any = null;
+      const triedModels = new Set<string>();
 
-      for (const dictAI of dictSequence) {
+      const healthyFirst = [
+        ...dictSequence.filter((d) => !isModelCoolingDown(keyInfo.id, d.model)),
+        ...dictSequence.filter((d) => isModelCoolingDown(keyInfo.id, d.model)),
+      ];
+
+      for (const dictAI of healthyFirst) {
+        if (triedModels.has(dictAI.model)) continue;
+        triedModels.add(dictAI.model);
+
         try {
-          const modelConfig = { ...config };
-          if (!dictAI.model.startsWith('gemini-3') && modelConfig.thinkingConfig) {
-            delete modelConfig.thinkingConfig;
-          }
-          const res = await ai.models.generateContent({
-            model: dictAI.model,
-            contents,
-            config: modelConfig,
-          });
+          const modelConfig = buildFastModelConfig(dictAI.model, config);
+          const res = await withTimeout(
+            ai.models.generateContent({
+              model: dictAI.model,
+              contents,
+              config: modelConfig,
+            }),
+            18000,
+            dictAI.model
+          );
           if (res && res.text) {
             return {
               res,
@@ -434,38 +581,8 @@ export async function callGeminiDictionaryAlternating(
           }
         } catch (err: any) {
           lastError = err;
+          markModelUnhealthy(keyInfo.id, dictAI.model, err);
           console.warn(`[DICTIONARY AI] Model ${dictAI.model} (${dictAI.name}) gặp lỗi, thử tiếp:`, err?.message || err);
-          // Thử fallback model của riêng từ điển AI
-          if (dictAI.fallbackModel && dictAI.fallbackModel !== dictAI.model) {
-            try {
-              const fallbackConfig = { ...config };
-              if (!dictAI.fallbackModel.startsWith('gemini-3') && fallbackConfig.thinkingConfig) {
-                delete fallbackConfig.thinkingConfig;
-              }
-              const resFallback = await ai.models.generateContent({
-                model: dictAI.fallbackModel,
-                contents,
-                config: fallbackConfig,
-              });
-              if (resFallback && resFallback.text) {
-                return {
-                  res: resFallback,
-                  aiInfo: {
-                    id: dictAI.id,
-                    name: `${dictAI.name} (Tương thích)`,
-                    model: dictAI.fallbackModel,
-                    turn: currentTurn + 1,
-                    activeKeyName: keyInfo.name,
-                    activeKeyIndex: keyIndex,
-                  },
-                };
-              }
-            } catch (err2: any) {
-              lastError = err2;
-              console.warn(`[DICTIONARY AI] Fallback model ${dictAI.fallbackModel} gặp lỗi:`, err2?.message || err2);
-            }
-          }
-          await new Promise((resolve) => setTimeout(resolve, 80));
         }
       }
 
@@ -486,38 +603,95 @@ export async function callGeminiDictionaryAlternating(
 // =========================================================================
 // NHÓM 3: CÁC TÍNH NĂNG CÒN LẠI (NON-TUTOR, NON-DICTIONARY)
 // OCR trích xuất ảnh, Bóc tách Sách, Đề thi, Nhật ký, Tạo từ vựng, Nhập vai...
-// Dùng nhóm mô hình độc lập: gemini-3.8-flash, gemini-flash-latest, gemini-3.1-flash-lite
 // =========================================================================
 export const NON_TUTOR_MODELS = [
   'gemini-3.1-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-flash-latest',
+  'gemini-4-hydrogen',
 ];
 
-export async function callNonTutorGeminiWithRetry(options: any, contents: any, config?: any) {
+export async function callNonTutorGeminiWithRetry(options: any, contents: any, config?: any, timeoutMs = 45000) {
   const execution = await executeWithDualKeyFailover(
     options,
     'General Feature Call',
-    async (ai) => {
+    async (ai, keyInfo) => {
       let lastError: any = null;
+      const healthyFirst = [
+        ...NON_TUTOR_MODELS.filter((m) => !isModelCoolingDown(keyInfo.id, m)),
+        ...NON_TUTOR_MODELS.filter((m) => isModelCoolingDown(keyInfo.id, m)),
+      ];
 
-      for (const model of NON_TUTOR_MODELS) {
+      for (const model of healthyFirst) {
         try {
-          const res = await ai.models.generateContent({
-            model,
-            contents,
-            config,
-          });
+          const modelConfig = buildFastModelConfig(model, config);
+          const res = await withTimeout(
+            ai.models.generateContent({
+              model,
+              contents,
+              config: modelConfig,
+            }),
+            timeoutMs,
+            model
+          );
           if (res && res.text) {
             return res;
           }
         } catch (err: any) {
           lastError = err;
-          await new Promise((resolve) => setTimeout(resolve, 150));
+          markModelUnhealthy(keyInfo.id, model, err);
+          console.warn(`[GENERAL AI] Model ${model} gặp lỗi, chuyển dự phòng:`, err?.message || err);
         }
       }
 
       throw lastError || new Error('Không thể kết nối với các mô hình AI tính năng tiện ích.');
+    }
+  );
+
+  return execution.result;
+}
+
+export const HIGH_ACCURACY_READING_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+];
+
+/**
+ * Trình gọi AI chuyên biệt độ chính xác cao cho Đọc tài liệu (DOCX, PDF, Ảnh OCR, Sách giáo khoa):
+ * Ưu tiên gemini-4-hydrogen (ThinkingLevel.MEDIUM) để đọc chuẩn từng ký tự Hangul/Hán tự/IPA/dấu tiếng Việt và bảng biểu nhiều cột.
+ */
+export async function callHighAccuracyReadingGemini(options: any, contents: any, config?: any, timeoutMs = 75000) {
+  const execution = await executeWithDualKeyFailover(
+    options,
+    'High-Accuracy Document Reading',
+    async (ai, keyInfo) => {
+      let lastError: any = null;
+      const healthyFirst = [
+        ...HIGH_ACCURACY_READING_MODELS.filter((m) => !isModelCoolingDown(keyInfo.id, m)),
+        ...HIGH_ACCURACY_READING_MODELS.filter((m) => isModelCoolingDown(keyInfo.id, m)),
+      ];
+
+      for (const model of healthyFirst) {
+        try {
+          const modelConfig = buildFastModelConfig(model, config, true);
+          const res = await withTimeout(
+            ai.models.generateContent({
+              model,
+              contents,
+              config: modelConfig,
+            }),
+            timeoutMs,
+            model
+          );
+          if (res && res.text) {
+            return res;
+          }
+        } catch (err: any) {
+          lastError = err;
+          markModelUnhealthy(keyInfo.id, model, err);
+          console.warn(`[READING AI] Model ${model} gặp lỗi, chuyển dự phòng:`, err?.message || err);
+        }
+      }
+
+      throw lastError || new Error('Không thể kết nối với các mô hình AI đọc tài liệu.');
     }
   );
 
@@ -536,7 +710,26 @@ export function safeParseJSON(text: string) {
   try {
     return JSON.parse(cleanText);
   } catch (err) {
-    console.error('Failed to parse JSON from AI response:', cleanText);
+    // Khôi phục thông minh nếu JSON tài liệu dài bị cắt ngang ở cuối
+    if (firstBrace !== -1) {
+      let candidate = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim().substring(firstBrace);
+      const lastObjEnd = candidate.lastIndexOf('}');
+      if (lastObjEnd > 0) {
+        const sliced = candidate.substring(0, lastObjEnd + 1);
+        const attempts = [
+          `${sliced}]}`,
+          `${sliced}]}}`,
+          `${sliced}}`,
+          `${sliced}]`,
+        ];
+        for (const attempt of attempts) {
+          try {
+            return JSON.parse(attempt);
+          } catch {}
+        }
+      }
+    }
+    console.error('Failed to parse JSON from AI response:', cleanText.slice(0, 500));
     return {};
   }
 }
@@ -596,7 +789,18 @@ export function getKeysStatus(options?: { customApiKey?: string; customApiKey2?:
 // HANDLER: 1. GIA SƯ AI ĐỐI THOẠI & PHÂN TÍCH HÌNH ẢNH (NHÓM 1)
 // =========================================================================
 export async function handleChat(body: any, headers?: any) {
-  const { messages, language, imageBase64, imageMime, responseLength, customApiKey, customApiKey2 } = body;
+  const {
+    messages,
+    language,
+    imageBase64,
+    imageMime,
+    fileBase64,
+    fileMime,
+    fileName,
+    responseLength,
+    customApiKey,
+    customApiKey2,
+  } = body;
   const langName = language === 'en' ? 'English (Tiếng Anh)' : language === 'ko' ? 'Korean (Tiếng Hàn)' : 'Chinese (Tiếng Trung)';
 
   const lengthDirective = responseLength === 'short'
@@ -616,7 +820,7 @@ Nhiệm vụ của Gia sư AI Chuyên biệt:
 3. Với Tiếng Anh: Cung cấp phiên âm IPA chuẩn xác cho từ/cụm từ quan trọng.
 4. Với Tiếng Hàn: Cung cấp Hangul, phiên âm Romaja và phân tích kính ngữ (존댓말/반말).
 5. Với Tiếng Trung: Cung cấp chữ Hán (Giản thể/Phồn thể), Pinyin có dấu thanh và bộ thủ.
-6. Khi xử lý HÌNH ẢNH đính kèm (sách giáo khoa, bảng từ, bài tập): Phân tích chi tiết hình ảnh bằng nhãn quan AI cao cấp nhất, đọc chữ (OCR), dịch nghĩa và giải thích ngữ pháp bài tập sâu sát.
+6. Khi xử lý HÌNH ẢNH hoặc TÀI LIỆU đính kèm (DOCX, PDF, TXT, ảnh sách giáo khoa, bảng từ, bài tập): Đọc chính xác tuyệt đối từng ký tự, từng dòng bảng biểu, KHÔNG bỏ sót hay bịa đặt; dịch nghĩa và giải thích ngữ pháp sâu sát.
 7. KHẢ NĂNG NHẬN BIẾT & PHÂN LOẠI BÀI HỌC (LESSON CLASSIFICATION): Bạn có khả năng đọc, nhận biết và phân biệt chính xác từ vựng và ngữ pháp thuộc bài học nào (Bài 1, Bài 2, Bài 3... theo giáo trình chuẩn). Khi giải thích hay trả lời người học về bài học cụ thể, hãy ghi rõ vị trí bài học tương ứng.
 
 Nếu trong phản hồi có các từ vựng mới tiêu biểu đáng lưu vào sổ từ, hãy đính kèm ở cuối bài khối JSON:
@@ -637,21 +841,47 @@ Nếu trong phản hồi có các từ vựng mới tiêu biểu đáng lưu và
 ---END_VOCAB_SUGGESTIONS---
 Trả lời bằng tiếng Việt thân thiện, rõ ràng, định dạng Markdown đẹp mắt.`;
 
+  const attachmentData = fileBase64 || imageBase64;
+  const attachmentMime = fileMime || imageMime;
+  let parsedAttachment: Awaited<ReturnType<typeof parseDocumentForGemini>> | null = null;
+  if (attachmentData) {
+    parsedAttachment = await parseDocumentForGemini({
+      base64Data: attachmentData,
+      mimeType: attachmentMime,
+      fileName,
+      maxEmbeddedImages: 4,
+    });
+  }
+
   let contents: any[] = [];
   if (Array.isArray(messages) && messages.length > 0) {
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-      const isLastMsg = i === messages.length - 1;
+    const recentMessages = messages.slice(-12);
+    for (let i = 0; i < recentMessages.length; i++) {
+      const msg = recentMessages[i];
+      const isLastMsg = i === recentMessages.length - 1;
       const msgText = msg.content || msg.text || '';
-      const msgImage = isLastMsg && imageBase64 ? imageBase64 : msg.image_url || msg.image;
+      const fallbackMsgImg = isLastMsg && !parsedAttachment ? (msg.image_url || msg.image) : undefined;
 
-      if (msgImage) {
+      if (isLastMsg && parsedAttachment) {
+        const parts: any[] = [...parsedAttachment.inlineParts];
+        const docTextBlock = parsedAttachment.extractedText
+          ? `\n\n[NỘI DUNG TÀI LIỆU "${fileName || 'đính kèm'}" (${parsedAttachment.kind.toUpperCase()}):\n"""\n${parsedAttachment.extractedText.slice(0, 28000)}\n"""]\n`
+          : '';
+        parts.push({
+          text:
+            `${msgText || 'Hãy đọc kỹ tài liệu/hình ảnh đính kèm này, phân tích chính xác nội dung, dịch nghĩa và giải thích từ vựng/ngữ pháp quan trọng.'}${docTextBlock}`,
+        });
+        contents.push({
+          role: msg.role === 'assistant' || msg.sender === 'ai' ? 'model' : 'user',
+          parts,
+        });
+      } else if (fallbackMsgImg) {
         contents.push({
           role: msg.role === 'assistant' || msg.sender === 'ai' ? 'model' : 'user',
           parts: [
             {
               inlineData: {
-                data: msgImage.replace(/^data:image\/[a-z0-9\+\.-]+;base64,/, ''),
+                data: fallbackMsgImg.replace(/^data:image\/[a-z0-9\+\.-]+;base64,/, ''),
                 mimeType: imageMime || 'image/jpeg',
               },
             },
@@ -674,10 +904,6 @@ Trả lời bằng tiếng Việt thân thiện, rõ ràng, định dạng Markd
     contents,
     {
       systemInstruction,
-      temperature: 0.6,
-      thinkingConfig: {
-        thinkingBudget: 0,
-      },
     },
     body.turn
   );
@@ -703,7 +929,8 @@ Trả lời bằng tiếng Việt thân thiện, rõ ràng, định dạng Markd
 // HANDLER: 2. TRA CỨU ĐẠI TỪ ĐIỂN HỌC THUẬT SONG NGỮ (NHÓM 2 - ĐỘC QUYỀN)
 // =========================================================================
 const serverDictionaryCache = new Map<string, any>();
-const MAX_SERVER_CACHE_SIZE = 500;
+const inFlightDictionaryLookups = new Map<string, Promise<any>>();
+const MAX_SERVER_CACHE_SIZE = 1000;
 
 export async function handleDictionaryLookup(body: any, headers?: any, localVocabs?: any[]) {
   const { query, language, mode, forceRefresh, customApiKey, customApiKey2 } = body;
@@ -721,6 +948,11 @@ export async function handleDictionaryLookup(body: any, headers?: any, localVoca
       ...cached,
       fromCache: true,
     };
+  }
+
+  // Nếu cùng từ khóa đang được tra cứu song song, dùng chung Promise thay vì gọi trùng AI
+  if (!forceRefresh && inFlightDictionaryLookups.has(cacheKey)) {
+    return inFlightDictionaryLookups.get(cacheKey)!;
   }
 
   // Khi tìm những từ đã có sẵn trong kho từ vựng và không phải làm mới:
@@ -781,153 +1013,102 @@ export async function handleDictionaryLookup(body: any, headers?: any, localVoca
   const langName = language === 'en' ? 'Tiếng Anh' : language === 'ko' ? 'Tiếng Hàn' : 'Tiếng Trung';
   const targetScript = language === 'en' ? 'IPA' : language === 'ko' ? 'Hangul & Romaja' : 'Chữ Hán & Pinyin';
 
-  const prompt = `Bạn là Đại từ điển Ngôn ngữ Song ngữ và Đối chiếu học thuật chuyên sâu nhất (Anh - Hàn - Trung - Việt).
-Người dùng đang tra cứu từ khóa: "${qClean}"
-Ngôn ngữ mục tiêu chính: ${langName} (${language})
-Chế độ tra cứu: ${mode || 'auto'} (tự động nhận diện từ khóa là tiếng Việt hay ${langName}).
+  // Prompt tối giản tối đa số token đầu ra (giảm ~55% token sinh ra -> tra AI nhanh gấp đôi)
+  const prompt = `Tra từ điển ${langName}<->Việt cực nhanh cho "${qClean}" (${mode || 'auto'}). Nếu là tiếng Việt hãy dịch sang từ ${langName} tự nhiên nhất. Ngắn gọn tối đa, trả JSON duy nhất:
+{"found":true,"word":"từ ${langName}","originalScript":"chữ gốc","phonetic":"${targetScript}","partOfSpeech":"loại từ","level":"A1-C2/TOPIK1-6/HSK1-6","bai_hoc":"chủ đề ngắn","primaryMeaning":"nghĩa Việt ngắn gọn","additionalMeanings":["1 nghĩa phụ"],"hanVietOrRoot":"Hán Việt/gốc từ ngắn","englishMeaning":"EN","koreanMeaning":"KO","chineseMeaning":"ZH","definition":"1 câu ngắn <=15 từ","examples":[{"sentence":"1 câu ví dụ ngắn","phonetic":"phiên âm","translation":"dịch Việt"}],"synonyms":["2 từ"],"antonyms":["1 từ"],"collocations":["2 cụm"],"conjugationsOrForms":[{"form":"biến thể","description":"ghi chú ngắn"}],"grammarNotes":"1 câu ngắn","mnemonic":"mẹo nhớ ngắn"}`;
 
-Nhiệm vụ: Phân tích tra cứu mục từ một cách chuẩn xác, học thuật, toàn diện và tự nhiên nhất theo cấu trúc JSON.
-Hãy cung cấp:
-1. "word": Từ vựng chuẩn trong ${langName} (hoặc từ được tra). Nếu người dùng gõ tiếng Việt, hãy dịch sang từ ${langName} tương đương tự nhiên và phổ biến nhất.
-2. "originalScript": Chữ Hán/Hangul gốc (nếu là Tiếng Trung thì đưa chữ Giản thể & Phồn thể; nếu là Tiếng Hàn thì đưa chữ Hangul; nếu là Tiếng Anh thì đưa từ gốc).
-3. "phonetic": Phiên âm chuẩn quốc tế (${targetScript}). Tiếng Anh phải có IPA chuẩn (ví dụ: /ˈbjuːtɪfl/), Tiếng Hàn có Romaja chuẩn (ví dụ: [chug-ha-hae-yo]), Tiếng Trung có Pinyin kèm thanh điệu (ví dụ: nǐ hǎo).
-4. "partOfSpeech": Loại từ tiếng Việt (Danh từ, Động từ, Tính từ, Trạng từ, Cụm từ, v.v.).
-5. "level": Cấp độ (ví dụ A1, A2, B1, B2, C1, C2 cho tiếng Anh; TOPIK 1..6 cho tiếng Hàn; HSK 1..6 cho tiếng Trung).
-6. "primaryMeaning": Nghĩa tiếng Việt chính xác và ngắn gọn nhất.
-7. "additionalMeanings": Mảng 2-4 nghĩa phụ hoặc các nét nghĩa ngữ cảnh khác nhau bằng tiếng Việt.
-8. "hanVietOrRoot": Âm Hán Việt và chữ Hán tương ứng (rất quan trọng đối với người Việt học tiếng Hàn/Trung, ví dụ 한국 [Hán Việt: Hàn Quốc], 成功 [Hán Việt: Thành công]). Nếu là tiếng Anh, có thể ghi gốc từ Latin/Hy Lạp hoặc từ tương đương Hán Việt.
-9. "englishMeaning": Nghĩa tương đương trong Tiếng Anh.
-10. "koreanMeaning": Nghĩa tương đương trong Tiếng Hàn.
-11. "chineseMeaning": Nghĩa tương đương trong Tiếng Trung.
-12. "definition": Giải thích định nghĩa ngữ cảnh và sắc thái sử dụng bằng tiếng Việt.
-13. "examples": Danh sách 2-4 câu ví dụ thực tế sử dụng từ trên (mỗi câu gồm: "sentence": câu ngoại ngữ, "phonetic": phiên âm, "translation": bản dịch tiếng Việt).
-14. "synonyms": Danh sách 2-5 từ đồng nghĩa trong ${langName}.
-15. "antonyms": Danh sách 2-5 từ trái nghĩa trong ${langName}.
-16. "collocations": 2-4 cụm từ kết hợp tự nhiên (collocations / thành ngữ) thông dụng.
-17. "conjugationsOrForms": Dạng chia động từ hoặc biến thể quan trọng (ví dụ tiếng Hàn: dạng kính ngữ trang trọng, dạng thân mật, quá khứ, tương lai; tiếng Anh: V1, V2, V3, danh từ liên quan; tiếng Trung: từ ghép hay gặp). Mảng các object: {"form": "tên dạng", "description": "từ biến thể"}.
-18. "grammarNotes": Ghi chú ngữ pháp hoặc lưu ý tránh dùng sai (nếu có).
-19. "mnemonic": Mẹo ghi nhớ từ vựng dễ thuộc hoặc liên tưởng thú vị.
-20. "bai_hoc": Phân loại bài học đề xuất theo giáo trình chuẩn (ví dụ: "Bài 1: Chào hỏi", "Bài 2: Gia đình", "Unit 1", v.v.).
+  const executeLookup = async () => {
+    let resultObj: any = null;
+    try {
+      resultObj = await callGeminiDictionaryAlternating(
+        { customApiKey, customApiKey2, headers },
+        prompt,
+        {
+          responseMimeType: 'application/json',
+          maxOutputTokens: 520,
+        }
+      );
+    } catch (aiErr: any) {
+      console.warn('[DICTIONARY LOOKUP] Tất cả AI models đều bận hoặc gặp sự cố, kiểm tra kho dữ liệu nội bộ:', aiErr?.message || aiErr);
 
-Trả về duy nhất định dạng JSON chuẩn:
-{
-  "found": true,
-  "word": "từ",
-  "originalScript": "chữ gốc",
-  "phonetic": "phiên âm",
-  "partOfSpeech": "loại từ",
-  "level": "cấp độ",
-  "bai_hoc": "Bài 1 (Phân loại bài học)",
-  "primaryMeaning": "nghĩa chính",
-  "additionalMeanings": ["nghĩa 1", "nghĩa 2"],
-  "hanVietOrRoot": "âm Hán Việt",
-  "englishMeaning": "English meaning",
-  "koreanMeaning": "Korean meaning",
-  "chineseMeaning": "Chinese meaning",
-  "definition": "định nghĩa chi tiết",
-  "examples": [
-    {
-      "sentence": "câu ví dụ",
-      "phonetic": "phiên âm",
-      "translation": "dịch nghĩa"
-    }
-  ],
-  "synonyms": ["từ đồng nghĩa"],
-  "antonyms": ["từ trái nghĩa"],
-  "collocations": ["cụm từ hay đi kèm"],
-  "conjugationsOrForms": [
-    { "form": "tên thể", "description": "dạng từ" }
-  ],
-  "grammarNotes": "lưu ý ngữ pháp",
-  "mnemonic": "mẹo nhớ"
-}`;
+      if (localVocabs && localVocabs.length > 0) {
+        const matchRes = findBestVocabularyMatch(localVocabs, qClean, 800);
+        const matched = matchRes ? (matchRes.item as any) : null;
 
-  // Gọi độc quyền 2 con AI chỉ dành riêng cho Tra Từ Điển với 2 Mã Nguồn Gemini API
-  let resultObj: any = null;
-  try {
-    resultObj = await callGeminiDictionaryAlternating(
-      { customApiKey, customApiKey2, headers },
-      prompt,
-      {
-        responseMimeType: 'application/json',
-        temperature: 0.2,
-        thinkingConfig: {
-          thinkingBudget: 0,
-        },
+        if (matched) {
+          return {
+            found: true,
+            word: matched.tu,
+            originalScript: matched.tu,
+            phonetic: matched.phien_am || '',
+            partOfSpeech: matched.loai_tu || 'Từ vựng',
+            level: matched.cap_do || 'Cơ bản',
+            bai_hoc: matched.bai_hoc || 'Bài 1',
+            primaryMeaning: matched.nghia,
+            additionalMeanings: [],
+            hanVietOrRoot: matched.nghia_tieng_han || '',
+            englishMeaning: matched.nghia_tieng_anh || '',
+            koreanMeaning: matched.nghia_tieng_han || '',
+            chineseMeaning: '',
+            definition: `Định nghĩa tra cứu từ Sổ Từ Vựng: ${matched.nghia}`,
+            examples: matched.vi_du ? [{ sentence: matched.vi_du, phonetic: '', translation: matched.vi_du_dich || '' }] : [],
+            synonyms: [],
+            antonyms: [],
+            collocations: [],
+            conjugationsOrForms: [],
+            query: qClean,
+            language,
+            aiModel: 'Kho Từ Vựng Nội Bộ (Dự Phòng Ngoại Tuyến)',
+            aiModelId: 'local-store',
+            turn: 1,
+            fromCache: false,
+            fromLocalDatabase: true,
+          };
+        }
       }
-    );
-  } catch (aiErr: any) {
-    console.warn('[DICTIONARY LOOKUP] Tất cả AI models đều bận hoặc gặp sự cố, kiểm tra kho dữ liệu nội bộ:', aiErr?.message || aiErr);
-    
-    // Nếu AI gặp sự cố (ví dụ 503 spike từ Google), thử đối chiếu trong kho từ vựng nội bộ của app
-    if (localVocabs && localVocabs.length > 0) {
-      const matchRes = findBestVocabularyMatch(localVocabs, qClean, 800);
-      const matched = matchRes ? (matchRes.item as any) : null;
 
-      if (matched) {
-        return {
-          found: true,
-          word: matched.tu,
-          originalScript: matched.tu,
-          phonetic: matched.phien_am || '',
-          partOfSpeech: matched.loai_tu || 'Từ vựng',
-          level: matched.cap_do || 'Cơ bản',
-          bai_hoc: matched.bai_hoc || 'Bài 1',
-          primaryMeaning: matched.nghia,
-          additionalMeanings: [],
-          hanVietOrRoot: matched.nghia_tieng_han || '',
-          englishMeaning: matched.nghia_tieng_anh || '',
-          koreanMeaning: matched.nghia_tieng_han || '',
-          chineseMeaning: '',
-          definition: `Định nghĩa tra cứu từ Sổ Từ Vựng: ${matched.nghia}`,
-          examples: matched.vi_du ? [{ sentence: matched.vi_du, phonetic: '', translation: matched.vi_du_dich || '' }] : [],
-          synonyms: [],
-          antonyms: [],
-          collocations: [],
-          conjugationsOrForms: [],
-          query: qClean,
-          language,
-          aiModel: 'Kho Từ Vựng Nội Bộ (Dự Phòng Ngoại Tuyến)',
-          aiModelId: 'local-store',
-          turn: 1,
-          fromCache: false,
-          fromLocalDatabase: true,
-        };
+      throw aiErr;
+    }
+
+    const parsed = safeParseJSON(resultObj.res.text || '{}');
+    const finalResult = {
+      ...parsed,
+      query: qClean,
+      language,
+      found: Boolean(parsed.word || parsed.primaryMeaning),
+      aiModel: resultObj.aiInfo.name,
+      aiModelId: resultObj.aiInfo.id,
+      aiModelKey: resultObj.aiInfo.model,
+      turn: resultObj.aiInfo.turn,
+      fromCache: false,
+      activeKeyIndex: resultObj.aiInfo.activeKeyIndex,
+      totalKeys: resultObj.aiInfo.totalKeys,
+    };
+
+    if (finalResult.found) {
+      if (serverDictionaryCache.size >= MAX_SERVER_CACHE_SIZE) {
+        const firstKey = serverDictionaryCache.keys().next().value;
+        if (firstKey) serverDictionaryCache.delete(firstKey);
+      }
+      serverDictionaryCache.set(cacheKey, finalResult);
+      if (finalResult.word) {
+        const wordKey = `${language}:${mode || 'auto'}:${finalResult.word.toLowerCase()}`;
+        serverDictionaryCache.set(wordKey, finalResult);
       }
     }
 
-    throw aiErr;
-  }
-
-  const parsed = safeParseJSON(resultObj.res.text || '{}');
-  const finalResult = {
-    ...parsed,
-    query: qClean,
-    language,
-    found: Boolean(parsed.word || parsed.primaryMeaning),
-    aiModel: resultObj.aiInfo.name,
-    aiModelId: resultObj.aiInfo.id,
-    aiModelKey: resultObj.aiInfo.model,
-    turn: resultObj.aiInfo.turn,
-    fromCache: false,
-    activeKeyIndex: resultObj.aiInfo.activeKeyIndex,
-    totalKeys: resultObj.aiInfo.totalKeys,
+    return finalResult;
   };
 
-  // Lưu vào bộ đệm máy chủ
-  if (finalResult.found) {
-    if (serverDictionaryCache.size >= MAX_SERVER_CACHE_SIZE) {
-      const firstKey = serverDictionaryCache.keys().next().value;
-      if (firstKey) serverDictionaryCache.delete(firstKey);
-    }
-    serverDictionaryCache.set(cacheKey, finalResult);
-    if (finalResult.word) {
-      const wordKey = `${language}:${mode || 'auto'}:${finalResult.word.toLowerCase()}`;
-      serverDictionaryCache.set(wordKey, finalResult);
-    }
+  const promise = executeLookup();
+  if (!forceRefresh) {
+    inFlightDictionaryLookups.set(cacheKey, promise);
   }
-
-  return finalResult;
+  try {
+    return await promise;
+  } finally {
+    inFlightDictionaryLookups.delete(cacheKey);
+  }
 }
 
 // =========================================================================
@@ -965,11 +1146,8 @@ Yêu cầu trả về định dạng JSON hợp lệ duy nhất với cấu trú
     prompt,
     {
       responseMimeType: 'application/json',
-      temperature: 0.3,
-      thinkingConfig: {
-        thinkingBudget: 0,
-      },
-    }
+    },
+    20000
   );
 
   return safeParseJSON(response.text || '{}');
@@ -1021,11 +1199,8 @@ Guidelines:
     contents,
     {
       systemInstruction,
-      temperature: 0.7,
-      thinkingConfig: {
-        thinkingBudget: 0,
-      },
-    }
+    },
+    22000
   );
 
   return { reply: response.text || '' };
@@ -1069,11 +1244,8 @@ Hãy đánh giá chi tiết và trả về kết quả định dạng JSON thu�
     prompt,
     {
       responseMimeType: 'application/json',
-      temperature: 0.3,
-      thinkingConfig: {
-        thinkingBudget: 0,
-      },
-    }
+    },
+    25000
   );
 
   return safeParseJSON(response.text || '{}');
@@ -1124,144 +1296,193 @@ Trả về định dạng JSON thuần tuý với cấu trúc:
     prompt,
     {
       responseMimeType: 'application/json',
-      temperature: 0.3,
-      thinkingConfig: {
-        thinkingBudget: 0,
-      },
-    }
+    },
+    25000
   );
 
   return safeParseJSON(response.text || '{}');
 }
 
 export async function handleOcrExtract(body: any, headers?: any) {
-  const { imageBase64, images, language, customApiKey, customApiKey2 } = body;
-  const langName = language === 'en' ? 'Tiếng Anh' : language === 'ko' ? 'Tiếng Hàn' : 'Tiếng Trung';
+  const { imageBase64, images, files, fileBase64, fileMime, fileName, language, customApiKey, customApiKey2 } = body;
+  const targetLang = language || 'ko';
+  const langName = targetLang === 'en' ? 'Tiếng Anh' : targetLang === 'ko' ? 'Tiếng Hàn' : 'Tiếng Trung';
 
-  const prompt = `Bạn là hệ thống OCR Chuyên sâu & Trích xuất Dữ liệu Ngôn ngữ (${langName}) từ tài liệu/ảnh chụp sách với độ chính xác tuyệt đối.
+  // Thu thập toàn bộ tệp (Ảnh, DOCX, PDF, TXT/CSV) và phân tích chuẩn xác bằng documentParser
+  const inlineParts: any[] = [];
+  const extractedTextSections: string[] = [];
 
-YÊU CẦU QUAN TRỌNG HÀNG ĐẦU - ĐỌC VÀ TRÍCH XUẤT 100% TOÀN BỘ DỮ LIỆU TỪ ẢNH/TÀI LIỆU:
-1. TRÍCH XUẤT ĐẦY ĐỦ 100% CÁC TỪ VỰNG: Đọc lần lượt từng dòng, từng bảng từ trên xuống dưới. BẮT BUỘC trích xuất TẤT CẢ các từ vựng vào mảng "words".
-2. TRÍCH XUẤT CÁC CẤU TRÚC NGỮ PHÁP (NẾU CÓ): Nếu trong ảnh có bảng ngữ pháp, cấu trúc mẫu câu hoặc điểm ngữ pháp, hãy trích xuất vào mảng "grammar".
+  const fileItems: Array<{ data: string; mimeType?: string; name?: string }> = [];
+  if (Array.isArray(files) && files.length > 0) {
+    for (const f of files) {
+      if (f && (f.data || f.base64)) {
+        fileItems.push({ data: f.data || f.base64, mimeType: f.mimeType, name: f.name });
+      }
+    }
+  }
+  if (Array.isArray(images) && images.length > 0) {
+    for (let i = 0; i < images.length; i++) {
+      const img = images[i];
+      if (typeof img === 'string') {
+        fileItems.push({ data: img, mimeType: undefined, name: `file_${i + 1}` });
+      } else if (img && img.data) {
+        fileItems.push({ data: img.data, mimeType: img.mimeType, name: img.name || `file_${i + 1}` });
+      }
+    }
+  }
+  if (fileBase64) {
+    fileItems.push({ data: fileBase64, mimeType: fileMime, name: fileName });
+  }
+  if (imageBase64) {
+    fileItems.push({ data: imageBase64, mimeType: 'image/jpeg', name: 'image.jpg' });
+  }
+
+  for (const item of fileItems) {
+    const parsedDoc = await parseDocumentForGemini({
+      base64Data: item.data,
+      mimeType: item.mimeType,
+      fileName: item.name,
+      maxEmbeddedImages: 6,
+    });
+    if (parsedDoc.inlineParts.length > 0) {
+      inlineParts.push(...parsedDoc.inlineParts);
+    }
+    if (parsedDoc.extractedText) {
+      extractedTextSections.push(
+        `--- TÀI LIỆU: ${item.name || parsedDoc.kind.toUpperCase()} ---\n${parsedDoc.extractedText}`
+      );
+    }
+  }
+
+  if (inlineParts.length === 0 && extractedTextSections.length === 0) {
+    throw new Error('Không có tệp ảnh, PDF hoặc DOCX hợp lệ để trích xuất.');
+  }
+
+  const combinedDocText = extractedTextSections.join('\n\n');
+
+  const buildOcrPrompt = (textSegment?: string) => `Bạn là hệ thống OCR & Đọc Tài Liệu Học Thuật Chuyên Sâu (${langName}) với độ chính xác ký tự 100%.
+
+NGUYÊN TẮC ĐỌC CHÍNH XÁC TUYỆT ĐỐI (CRITICAL ACCURACY RULES):
+1. ĐỌC ĐẦY ĐỦ 100%, KHÔNG BỎ SÓT DÒNG NÀO: Quét lần lượt từng dòng, từng hàng bảng từ trên xuống dưới, trái sang phải. Trích xuất TOÀN BỘ từ vựng vào "words" và ngữ pháp (nếu có) vào "grammar".
+2. CHÍNH XÁC TỪNG KÝ TỰ GỐC — TUYỆT ĐỐI KHÔNG ĐOÁN MÒ HAY BỊA ĐẶT:
+   - Tiếng Hàn: Kiểm tra cực kỹ từng âm tiết Hangul và phụ âm cuối (받침: ㄴ/ㄹ/ㅁ/ㅇ/ㄱ/ㅂ/ㅅ...), nguyên âm (ㅓ/ㅗ, ㅐ/ㅔ, ㅜ/ㅡ) đúng hệt bản gốc.
+   - Tiếng Trung: Giữ đúng chữ Hán (Giản thể/Phồn thể) và đúng thanh điệu Pinyin (ā á ǎ à).
+   - Tiếng Anh: Đúng chính tả từng chữ cái và phiên âm IPA chuẩn quốc tế.
+   - Tiếng Việt: Giữ đúng dấu thanh tiếng Việt (sắc/huyền/hỏi/ngã/nặng) theo tài liệu gốc.
+   - Nếu tài liệu có ghi Bài/Unit/Chương (vd: Bài 3, Unit 2, 제1과), gán chính xác vào trường "bai_hoc" của từng mục thuộc bài đó.
 3. QUY TẮC ĐỐI ỨNG ANH - HÀN BẮT BUỘC:
-   - Nếu từ vựng là Tiếng Hàn (ko):
-     • "tu": Từ tiếng Hàn (Hangul).
-     • "phien_am": Phiên âm Romaja chuẩn (ví dụ: [po-gi-ha-da]).
-     • "nghia": Nghĩa Tiếng Việt chuẩn xác.
-     • "nghia_tieng_anh": BẮT BUỘC CÓ từ/nghĩa Tiếng Anh tương ứng chính xác (ví dụ: "to give up, abandon").
-     • "nghia_tieng_han": "".
-   - Nếu từ vựng là Tiếng Anh (en):
-     • "tu": Từ tiếng Anh.
-     • "phien_am": Phiên âm IPA chuẩn quốc tế (ví dụ: /ˈbjuːtɪfl/).
-     • "nghia": Nghĩa Tiếng Việt chuẩn xác.
-     • "nghia_tieng_han": BẮT BUỘC CÓ từ/nghĩa Tiếng Hàn tương ứng kèm Romaja (ví dụ: "아름다운 [a-reum-da-un]").
-     • "nghia_tieng_anh": "".
-   - Nếu từ vựng là Tiếng Trung (zh):
-     • "tu": Chữ Hán (giản thể hoặc phồn thể).
-     • "phien_am": Pinyin kèm dấu thanh (ví dụ: nǐ hǎo).
-     • "nghia": Nghĩa Tiếng Việt chuẩn xác (kèm âm Hán Việt nếu có).
+   - Nếu từ là Tiếng Hàn (ko): "tu" (Hangul), "phien_am" (Romaja), "nghia" (Tiếng Việt), "nghia_tieng_anh" (BẮT BUỘC có nghĩa tiếng Anh), "nghia_tieng_han": "".
+   - Nếu từ là Tiếng Anh (en): "tu" (Tiếng Anh), "phien_am" (IPA), "nghia" (Tiếng Việt), "nghia_tieng_han" (BẮT BUỘC có từ tiếng Hàn kèm Romaja), "nghia_tieng_anh": "".
+   - Nếu từ là Tiếng Trung (zh): "tu" (Chữ Hán), "phien_am" (Pinyin có dấu thanh), "nghia" (Tiếng Việt kèm âm Hán Việt nếu có).
 
-Cấu trúc JSON đầu ra bắt buộc:
+${textSegment ? `NỘI DUNG TÀI LIỆU ĐÃ GIẢI MÃ NGUYÊN BẢN (GIỮ NGUYÊN CẤU TRÚC BẢNG & TIÊU ĐỀ):\n"""\n${textSegment}\n"""\n` : 'Hãy đọc cực kỳ cẩn thận từng dòng và từng ô bảng trong hình ảnh/tài liệu đính kèm.'}
+
+Trả về DUY NHẤT JSON hợp lệ:
 {
-  "language": "${language}",
-  "title": "Tên chủ đề trích xuất",
+  "language": "${targetLang}",
+  "title": "Tên chủ đề/tài liệu trích xuất",
   "words": [
     {
-      "tu": "từ",
-      "phien_am": "phiên âm",
-      "nghia": "nghĩa tiếng Việt",
-      "nghia_tieng_han": "nghĩa tiếng Hàn kèm Romaja (nếu từ là tiếng Anh)",
-      "nghia_tieng_anh": "nghĩa tiếng Anh (nếu từ là tiếng Hàn)",
-      "loai_tu": "Danh từ / Động từ / Tính từ",
-      "cap_do": "Cấp độ đề xuất",
+      "tu": "từ gốc chính xác 100%",
+      "phien_am": "phiên âm chuẩn",
+      "nghia": "nghĩa tiếng Việt chính xác",
+      "nghia_tieng_han": "nghĩa tiếng Hàn kèm Romaja (nếu là tiếng Anh)",
+      "nghia_tieng_anh": "nghĩa tiếng Anh (nếu là tiếng Hàn)",
+      "loai_tu": "Danh từ / Động từ / Tính từ / Phó từ / Cụm từ",
+      "cap_do": "Cấp độ",
       "chu_de": "Chủ đề",
-      "bai_hoc": "Bài 1 (Tên hoặc số bài học trích xuất/nhận diện được)",
-      "vi_du": "Câu ví dụ ngoại ngữ",
+      "bai_hoc": "Bài 1",
+      "vi_du": "Câu ví dụ ngoại ngữ (nếu tài liệu có thì giữ nguyên)",
       "vi_du_dich": "Dịch ví dụ tiếng Việt"
     }
   ],
   "grammar": [
     {
       "cau_truc": "Cấu trúc ngữ pháp",
-      "giai_thich": "Ý nghĩa & giải thích bằng tiếng Việt",
+      "giai_thich": "Ý nghĩa & giải thích tiếng Việt",
       "cong_thuc": "Công thức kết hợp",
       "cap_do": "Cấp độ",
       "chu_de": "Chủ đề",
-      "bai_hoc": "Bài 1 (Tên hoặc số bài học trích xuất)",
+      "bai_hoc": "Bài 1",
       "vi_du": "Câu ví dụ",
       "vi_du_dich": "Dịch ví dụ"
     }
   ]
 }`;
 
-  const parseBase64Item = (item: any, defaultMime = 'image/jpeg') => {
-    let dataStr = typeof item === 'string' ? item : (item?.data || '');
-    let mimeType = (typeof item === 'object' && item?.mimeType) ? item.mimeType : defaultMime;
-    if (dataStr.startsWith('data:')) {
-      const match = dataStr.match(/^data:([^;]+);base64,(.+)$/);
-      if (match) {
-        mimeType = match[1] || mimeType;
-        dataStr = match[2];
-      } else {
-        dataStr = dataStr.replace(/^data:[^;]+;base64,/, '');
-      }
-    }
-    return { data: dataStr, mimeType };
-  };
+  const allWords: any[] = [];
+  const allGrammar: any[] = [];
+  let title = fileName ? fileName.replace(/\.[^/.]+$/, '') : 'Dữ liệu bóc tách tài liệu';
+  let detectedLang = targetLang;
 
-  let parts: any[] = [];
-  if (Array.isArray(images) && images.length > 0) {
-    images.forEach((img) => {
-      const parsed = parseBase64Item(img, 'image/jpeg');
-      if (parsed.data) {
-        parts.push({
-          inlineData: {
-            data: parsed.data,
-            mimeType: parsed.mimeType,
-          },
-        });
-      }
-    });
-  } else if (imageBase64) {
-    const parsed = parseBase64Item(imageBase64, 'image/jpeg');
-    if (parsed.data) {
-      parts.push({
-        inlineData: {
-          data: parsed.data,
-          mimeType: parsed.mimeType,
-        },
-      });
+  const textChunks = combinedDocText ? chunkDocumentText(combinedDocText, 14000) : [];
+
+  if (textChunks.length > 1) {
+    // Chia nhỏ tài liệu DOCX/TXT dài để đọc trọn vẹn 100% không sót dòng
+    for (let idx = 0; idx < textChunks.length; idx++) {
+      const parts: any[] = idx === 0 ? [...inlineParts] : [];
+      parts.push({ text: buildOcrPrompt(textChunks[idx]) });
+      const response = await callHighAccuracyReadingGemini(
+        { customApiKey, customApiKey2, headers },
+        parts,
+        { responseMimeType: 'application/json' },
+        75000
+      );
+      const parsed = safeParseJSON(response.text || '{}');
+      if (idx === 0 && parsed.title) title = parsed.title;
+      if (parsed.language) detectedLang = parsed.language;
+      const chunkWords = parsed.words || parsed.vocabulary || parsed.tu_vung || [];
+      const chunkGrammar = parsed.grammar || parsed.ngu_phap || [];
+      if (Array.isArray(chunkWords)) allWords.push(...chunkWords);
+      if (Array.isArray(chunkGrammar)) allGrammar.push(...chunkGrammar);
     }
+  } else {
+    const parts: any[] = [...inlineParts, { text: buildOcrPrompt(textChunks[0] || undefined) }];
+    const response = await callHighAccuracyReadingGemini(
+      { customApiKey, customApiKey2, headers },
+      parts,
+      { responseMimeType: 'application/json' },
+      75000
+    );
+    const parsed = safeParseJSON(response.text || '{}');
+    if (parsed.title) title = parsed.title;
+    if (parsed.language) detectedLang = parsed.language;
+    const w = parsed.words || parsed.vocabulary || parsed.tu_vung || [];
+    const g = parsed.grammar || parsed.ngu_phap || [];
+    if (Array.isArray(w)) allWords.push(...w);
+    if (Array.isArray(g)) allGrammar.push(...g);
   }
 
-  parts.push({ text: prompt });
+  // Lọc sạch các dòng rỗng và loại bỏ trùng lặp nội bộ trong cùng lần đọc
+  const seenWordKeys = new Set<string>();
+  let finalWords = allWords.filter((w) => {
+    const term = String(w?.tu || w?.word || '').trim();
+    if (!term) return false;
+    const key = term.toLowerCase();
+    if (seenWordKeys.has(key)) return false;
+    seenWordKeys.add(key);
+    return true;
+  });
 
-  const response = await callNonTutorGeminiWithRetry(
-    { customApiKey, customApiKey2, headers },
-    parts,
-    {
-      responseMimeType: 'application/json',
-      temperature: 0.1,
-      thinkingConfig: {
-        thinkingBudget: 0,
-      },
-    }
-  );
-
-  const parsed = safeParseJSON(response.text || '{}');
-  const words = parsed.words || parsed.vocabulary || parsed.tu_vung || [];
-  const grammar = parsed.grammar || parsed.ngu_phap || [];
-
-  let finalWords = words;
-  if (Array.isArray(finalWords) && finalWords.length > 0) {
-    finalWords = await ensureBilingualCrossMeanings(finalWords, language, { customApiKey, customApiKey2, headers });
+  if (finalWords.length > 0) {
+    finalWords = await ensureBilingualCrossMeanings(finalWords, targetLang, { customApiKey, customApiKey2, headers });
   }
+
+  const seenGrammarKeys = new Set<string>();
+  const finalGrammar = allGrammar.filter((g) => {
+    const pattern = String(g?.cau_truc || g?.pattern || '').trim();
+    if (!pattern) return false;
+    const key = pattern.toLowerCase();
+    if (seenGrammarKeys.has(key)) return false;
+    seenGrammarKeys.add(key);
+    return true;
+  });
 
   return {
-    language: parsed.language || language,
-    title: parsed.title || 'Dữ liệu bóc tách từ ảnh',
+    language: detectedLang,
+    title,
     words: finalWords,
-    grammar: Array.isArray(grammar) ? grammar : [],
+    grammar: finalGrammar,
   };
 }
 
@@ -1283,68 +1504,86 @@ export async function handleExtractTextbook(body: any, headers?: any) {
 
   const targetLang = language || 'ko';
   const langName = targetLang === 'en' ? 'Tiếng Anh' : targetLang === 'ko' ? 'Tiếng Hàn' : 'Tiếng Trung';
-  const sourceText = (rawText || text || content || '').trim();
+  const userPastedText = (rawText || text || content || '').trim();
 
-  let modeDirective = 'BẮT BUỘC TRÍCH XUẤT CẢ TỪ VỰNG VÀ CẤU TRÚC NGỮ PHÁP.';
+  // Phân tích tệp đính kèm (hỗ trợ đầy đủ DOCX kể cả bảng & ảnh nhúng, PDF, TXT/CSV/MD, Ảnh)
+  const rawAttachment = fileBase64 || imageBase64 || '';
+  const parsedDoc = rawAttachment
+    ? await parseDocumentForGemini({
+        base64Data: rawAttachment,
+        mimeType: fileMime,
+        fileName,
+        maxEmbeddedImages: 6,
+      })
+    : null;
+
+  const combinedText = [parsedDoc?.extractedText || '', userPastedText].filter(Boolean).join('\n\n').trim();
+  const inlineParts = parsedDoc?.inlineParts || [];
+
+  if (!combinedText && inlineParts.length === 0) {
+    throw new Error('Vui lòng tải lên tệp tài liệu (DOCX, PDF, Ảnh, TXT) hoặc dán nội dung văn bản để AI phân tích.');
+  }
+
+  let modeDirective = 'BẮT BUỘC TRÍCH XUẤT ĐẦY ĐỦ CẢ TỪ VỰNG VÀ CẤU TRÚC NGỮ PHÁP.';
   if (extractMode === 'vocab') {
-    modeDirective = 'TẬP TRUNG TỐI ĐA VÀO TRÍCH XUẤT ĐẦY ĐỦ TOÀN BỘ TỪ VỰNG (mảng "vocabulary"), không cần trích xuất ngữ pháp.';
+    modeDirective = 'TẬP TRUNG TỐI ĐA VÀO TRÍCH XUẤT ĐẦY ĐỦ 100% TỪ VỰNG (mảng "vocabulary"), để trống mảng "grammar".';
   } else if (extractMode === 'grammar') {
-    modeDirective = 'TẬP TRUNG TỐI ĐA VÀO TRÍCH XUẤT TOÀN BỘ CÁC CẤU TRÚC NGỮ PHÁP (mảng "grammar"), không cần trích xuất từ vựng.';
+    modeDirective = 'TẬP TRUNG TỐI ĐA VÀO TRÍCH XUẤT ĐẦY ĐỦ 100% CẤU TRÚC NGỮ PHÁP (mảng "grammar"), để trống mảng "vocabulary".';
   }
 
   const customReq = customInstruction ? `Yêu cầu riêng từ người dùng: "${customInstruction}"` : '';
-  const fileContext = fileName ? `Tên tệp/sách: "${fileName}"` : '';
+  const fileContext = fileName
+    ? `Tên tệp/sách: "${fileName}"${parsedDoc?.kind ? ` (Định dạng: ${parsedDoc.kind.toUpperCase()}${parsedDoc.embeddedImageCount ? `, kèm ${parsedDoc.embeddedImageCount} ảnh nhúng` : ''})` : ''}`
+    : '';
 
-  const prompt = `Bạn là hệ thống AI Chuyên gia phân tích sách giáo khoa & tài liệu học ${langName} hàng đầu.
-Nhiệm vụ của bạn là đọc kỹ tài liệu/tệp đính kèm (hoặc văn bản) và trích xuất TOÀN DIỆN, ĐẦY ĐỦ 100% dữ liệu học tập thành định dạng JSON chuẩn xác.
+  const buildTextbookPrompt = (textSegment?: string, partLabel?: string) => `Bạn là hệ thống AI Chuyên gia đọc sách giáo khoa & tài liệu học ${langName} với ĐỘ CHÍNH XÁC TUYỆT ĐỐI.
+Nhiệm vụ: Đọc kỹ từng dòng, từng hàng bảng trong tài liệu và trích xuất ĐẦY ĐỦ 100% dữ liệu thành JSON chuẩn xác, KHÔNG BỎ SÓT VÀ KHÔNG BỊA ĐẶT.
 
 ${fileContext}
+${partLabel ? `PHẦN TÀI LIỆU: ${partLabel}` : ''}
 ${customReq}
 ${modeDirective}
 
-${sourceText ? `NỘI DUNG VĂN BẢN ĐÍNH KÈM:\n"""\n${sourceText}\n"""` : 'Hãy đọc kỹ toàn bộ tệp tài liệu/hình ảnh/PDF đính kèm bên dưới.'}
+NGUYÊN TẮC CHÍNH XÁC KÝ TỰ (CRITICAL ACCURACY):
+- Giữ nguyên 100% chính tả ký tự gốc: kiểm tra kỹ từng âm tiết Hangul & batchim (받침), từng nét chữ Hán & thanh điệu Pinyin, từng chữ cái Tiếng Anh & IPA, và đúng dấu thanh Tiếng Việt.
+- Với bảng nhiều cột (từ | phiên âm | nghĩa | ví dụ), ghép chính xác từng ô cùng hàng, tuyệt đối không lệch dòng.
+- Nhận diện chính xác tiêu đề Bài học / Chương / Unit (vd: "Bài 1", "Unit 2", "제3과") và gắn đúng vào trường "unit" của từng mục bên dưới tiêu đề đó.
 
-QUY ĐỊNH BẮT BUỘC VỀ DỮ LIỆU:
+${textSegment ? `NỘI DUNG TÀI LIỆU NGUYÊN BẢN:\n"""\n${textSegment}\n"""` : 'Hãy đọc kỹ toàn bộ tệp PDF/hình ảnh đính kèm bên dưới từ trang đầu đến trang cuối.'}
+
+QUY ĐỊNH DỮ LIỆU:
 1. Từ vựng ("vocabulary"):
-   - "tu": Từ gốc ngoại ngữ (${langName}).
-   - "phien_am": Phiên âm chuẩn (Romaja cho Hàn, IPA cho Anh, Pinyin cho Trung).
-   - "nghia": Nghĩa tiếng Việt chuẩn mực theo ngữ cảnh bài học.
-   - "nghia_tieng_han": Nếu ngôn ngữ là Tiếng Anh, BẮT BUỘC có từ/nghĩa Tiếng Hàn tương ứng kèm Romaja.
-   - "nghia_tieng_anh": Nếu ngôn ngữ là Tiếng Hàn, BẮT BUỘC có từ/nghĩa Tiếng Anh tương ứng.
+   - "tu": Từ gốc ngoại ngữ (${langName}) đúng 100%.
+   - "phien_am": Phiên âm chuẩn (Romaja cho Hàn, IPA cho Anh, Pinyin có dấu thanh cho Trung).
+   - "nghia": Nghĩa tiếng Việt chính xác theo tài liệu.
+   - "nghia_tieng_han": Nếu từ là Tiếng Anh, BẮT BUỘC có nghĩa Tiếng Hàn kèm Romaja.
+   - "nghia_tieng_anh": Nếu từ là Tiếng Hàn, BẮT BUỘC có nghĩa Tiếng Anh.
    - "loai_tu": Danh từ / Động từ / Tính từ / Phó từ / Cụm từ...
-   - "unit": Tên bài hoặc số chương (ví dụ: "Bài 1 - Giới thiệu", "Unit 3 - Daily Routines").
-   - "cap_do": Sơ cấp 1, Sơ cấp 2, Trung cấp, TOEIC 500, TOPIK 1, HSK 2...
+   - "unit": Tên bài / số bài (vd: "Bài 1", "Unit 3").
+   - "cap_do": Sơ cấp 1, TOPIK 1, TOEIC 500, HSK 2...
    - "chu_de": Chủ đề bài học.
-   - "vi_du": Câu ví dụ chuẩn trong sách.
+   - "vi_du": Câu ví dụ trong tài liệu (nếu không có, tạo 1 câu ngắn tự nhiên).
    - "vi_du_dich": Dịch câu ví dụ sang tiếng Việt.
+2. Ngữ pháp ("grammar"):
+   - "cau_truc", "giai_thich", "cong_thuc", "unit", "cap_do", "vi_du", "vi_du_dich", "ghi_chu".
 
-2. Cấu trúc ngữ pháp ("grammar"):
-   - "cau_truc": Tên cấu trúc hoặc mẫu câu ngữ pháp.
-   - "giai_thich": Ý nghĩa và giải thích cách sử dụng chi tiết bằng tiếng Việt.
-   - "cong_thuc": Công thức kết hợp cụ thể (ví dụ: V + 아/어/여야 하다, S + V + O...).
-   - "unit": Tên bài / Unit.
-   - "cap_do": Cấp độ (Sơ cấp, Trung cấp, v.v.).
-   - "vi_du": Câu ví dụ minh họa tự nhiên trong sách.
-   - "vi_du_dich": Dịch câu ví dụ tiếng Việt.
-   - "ghi_chu": Lưu ý, bất quy tắc hoặc ngữ cảnh dùng đặc biệt.
-
-Cấu trúc JSON phản hồi bắt buộc:
+Trả về DUY NHẤT JSON:
 {
   "bookTitle": "${fileName ? fileName.replace(/\.[^/.]+$/, '') : `Giáo trình ${langName}`}",
   "detectedLanguage": "${targetLang}",
-  "level": "Sơ cấp / Trung cấp / Cấp độ tổng quan",
+  "level": "Cấp độ tổng quan",
   "totalUnits": 1,
-  "summary": "Tóm tắt ngắn gọn nội dung kiến thức của tài liệu này",
+  "summary": "Tóm tắt ngắn gọn nội dung tài liệu",
   "unitList": ["Danh sách các bài học tìm thấy"],
   "vocabulary": [
     {
       "tu": "từ",
       "phien_am": "phiên âm",
       "nghia": "nghĩa tiếng Việt",
-      "nghia_tieng_han": "nghĩa tiếng Hàn kèm Romaja (nếu là tiếng Anh)",
-      "nghia_tieng_anh": "nghĩa tiếng Anh (nếu là tiếng Hàn)",
+      "nghia_tieng_han": "",
+      "nghia_tieng_anh": "",
       "loai_tu": "loại từ",
-      "unit": "Bài / Unit",
+      "unit": "Bài 1",
       "cap_do": "cấp độ",
       "chu_de": "chủ đề",
       "vi_du": "câu ví dụ",
@@ -1356,7 +1595,7 @@ Cấu trúc JSON phản hồi bắt buộc:
       "cau_truc": "cấu trúc ngữ pháp",
       "giai_thich": "ý nghĩa và giải thích tiếng Việt",
       "cong_thuc": "công thức kết hợp",
-      "unit": "Bài / Unit",
+      "unit": "Bài 1",
       "cap_do": "cấp độ",
       "vi_du": "câu ví dụ",
       "vi_du_dich": "dịch ví dụ",
@@ -1365,60 +1604,107 @@ Cấu trúc JSON phản hồi bắt buộc:
   ]
 }`;
 
-  let rawBase64 = fileBase64 || imageBase64 || '';
-  let mime = fileMime || 'application/pdf';
+  const textChunks = combinedText ? chunkDocumentText(combinedText, 15000) : [];
+  let bookTitle = fileName ? fileName.replace(/\.[^/.]+$/, '') : `Giáo trình ${langName}`;
+  let detectedLanguage = targetLang;
+  let level = 'Cơ bản - Tổng hợp';
+  let summary = '';
+  const unitSet = new Set<string>();
+  const allVocab: any[] = [];
+  const allGrammar: any[] = [];
 
-  if (rawBase64.startsWith('data:')) {
-    const match = rawBase64.match(/^data:([^;]+);base64,(.+)$/);
-    if (match) {
-      mime = match[1] || mime;
-      rawBase64 = match[2];
-    } else {
-      rawBase64 = rawBase64.replace(/^data:[^;]+;base64,/, '');
+  if (textChunks.length > 1) {
+    // Tài liệu DOCX / văn bản nhiều trang: xử lý theo từng phần (tối đa 5 phần) rồi hợp nhất 100%
+    const chunksToRun = textChunks.slice(0, 5);
+    for (let idx = 0; idx < chunksToRun.length; idx++) {
+      const parts: any[] = idx === 0 ? [...inlineParts] : [];
+      parts.push({
+        text: buildTextbookPrompt(chunksToRun[idx], `Phần ${idx + 1}/${chunksToRun.length}`),
+      });
+
+      const response = await callHighAccuracyReadingGemini(
+        { customApiKey, customApiKey2, headers },
+        parts,
+        { responseMimeType: 'application/json' },
+        80000
+      );
+
+      const parsed = safeParseJSON(response.text || '{}');
+      if (idx === 0) {
+        if (parsed.bookTitle || parsed.title) bookTitle = parsed.bookTitle || parsed.title;
+        if (parsed.detectedLanguage) detectedLanguage = parsed.detectedLanguage;
+        if (parsed.level) level = parsed.level;
+        if (parsed.summary) summary = parsed.summary;
+      }
+      if (Array.isArray(parsed.unitList)) {
+        parsed.unitList.forEach((u: any) => u && unitSet.add(String(u)));
+      }
+      const v = parsed.vocabulary || parsed.words || parsed.tu_vung || [];
+      const g = parsed.grammar || parsed.ngu_phap || [];
+      if (Array.isArray(v)) allVocab.push(...v);
+      if (Array.isArray(g)) allGrammar.push(...g);
     }
+  } else {
+    const parts: any[] = [...inlineParts, { text: buildTextbookPrompt(textChunks[0] || undefined) }];
+    const response = await callHighAccuracyReadingGemini(
+      { customApiKey, customApiKey2, headers },
+      parts,
+      { responseMimeType: 'application/json' },
+      80000
+    );
+
+    const parsed = safeParseJSON(response.text || '{}');
+    if (parsed.bookTitle || parsed.title) bookTitle = parsed.bookTitle || parsed.title;
+    if (parsed.detectedLanguage) detectedLanguage = parsed.detectedLanguage;
+    if (parsed.level) level = parsed.level;
+    if (parsed.summary) summary = parsed.summary;
+    if (Array.isArray(parsed.unitList)) {
+      parsed.unitList.forEach((u: any) => u && unitSet.add(String(u)));
+    }
+    const v = parsed.vocabulary || parsed.words || parsed.tu_vung || [];
+    const g = parsed.grammar || parsed.ngu_phap || [];
+    if (Array.isArray(v)) allVocab.push(...v);
+    if (Array.isArray(g)) allGrammar.push(...g);
   }
 
-  let parts: any[] = [];
-  if (rawBase64) {
-    parts.push({
-      inlineData: {
-        data: rawBase64,
-        mimeType: mime,
-      },
-    });
-  }
-  parts.push({ text: prompt });
+  // Lọc trùng lặp & mục rỗng sau khi hợp nhất
+  const seenVocab = new Set<string>();
+  let finalVocabulary = allVocab.filter((item) => {
+    const term = String(item?.tu || item?.word || '').trim();
+    if (!term) return false;
+    const key = term.toLowerCase();
+    if (seenVocab.has(key)) return false;
+    seenVocab.add(key);
+    if (item.unit) unitSet.add(String(item.unit));
+    return true;
+  });
 
-  const response = await callNonTutorGeminiWithRetry(
-    { customApiKey, customApiKey2, headers },
-    parts,
-    {
-      responseMimeType: 'application/json',
-      temperature: 0.1,
-      thinkingConfig: {
-        thinkingBudget: 0,
-      },
-    }
-  );
-
-  const parsed = safeParseJSON(response.text || '{}');
-  const vocabulary = parsed.vocabulary || parsed.words || parsed.tu_vung || [];
-  const grammar = parsed.grammar || parsed.ngu_phap || [];
-
-  let finalVocabulary = Array.isArray(vocabulary) ? vocabulary : [];
   if (finalVocabulary.length > 0) {
     finalVocabulary = await ensureBilingualCrossMeanings(finalVocabulary, targetLang, { customApiKey, customApiKey2, headers });
   }
 
+  const seenGrammar = new Set<string>();
+  const finalGrammar = allGrammar.filter((item) => {
+    const pattern = String(item?.cau_truc || item?.pattern || '').trim();
+    if (!pattern) return false;
+    const key = pattern.toLowerCase();
+    if (seenGrammar.has(key)) return false;
+    seenGrammar.add(key);
+    if (item.unit) unitSet.add(String(item.unit));
+    return true;
+  });
+
+  const unitList = unitSet.size > 0 ? Array.from(unitSet) : ['Bài học tổng hợp'];
+
   return {
-    bookTitle: parsed.bookTitle || parsed.title || fileName || `Giáo trình ${langName}`,
-    detectedLanguage: parsed.detectedLanguage || targetLang,
-    level: parsed.level || 'Cơ bản - Tổng hợp',
-    totalUnits: parsed.totalUnits || (parsed.unitList?.length || 1),
-    summary: parsed.summary || 'Đã bóc tách thành công nội dung sách giáo trình.',
-    unitList: parsed.unitList || ['Bài học tổng hợp'],
+    bookTitle,
+    detectedLanguage,
+    level,
+    totalUnits: unitList.length,
+    summary: summary || 'Đã đọc và bóc tách chính xác nội dung tài liệu.',
+    unitList,
     vocabulary: finalVocabulary,
-    grammar: Array.isArray(grammar) ? grammar : [],
+    grammar: finalGrammar,
   };
 }
 
@@ -1464,11 +1750,8 @@ Trả về kết quả chuẩn JSON duy nhất với cấu trúc:
     prompt,
     {
       responseMimeType: 'application/json',
-      temperature: 0.1,
-      thinkingConfig: {
-        thinkingBudget: 0,
-      },
-    }
+    },
+    25000
   );
 
   return safeParseJSON(response.text || '{"results":[]}');

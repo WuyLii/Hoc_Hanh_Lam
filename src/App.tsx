@@ -1,19 +1,41 @@
-import React, { useState, Component, ErrorInfo, ReactNode } from 'react';
+import React, { useState, lazy, Suspense, ErrorInfo, ReactNode } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Navbar } from './components/Navbar';
 import { Dashboard } from './components/Dashboard';
-import { ProficiencyLevelView } from './components/ProficiencyLevelView';
 import { DictionaryView } from './components/DictionaryView';
 import { VocabularyManager } from './components/VocabularyManager';
-import { GrammarManager } from './components/GrammarManager';
 import { GameReviewHub } from './components/games/GameReviewHub';
-import { MockTestView } from './components/MockTestView';
 import { AiChatboxView } from './components/AiChatboxView';
-import { StrokeGuideView } from './components/StrokeGuideView';
-import { NumbersView } from './components/NumbersView';
-import { DatabaseSettingsHub } from './components/DatabaseSettingsHub';
-import { OcrScannerModal } from './components/OcrScannerModal';
 import { ActiveGamePersistentBar } from './components/games/ActiveGamePersistentBar';
+
+// Lazy-load các trang phụ và modal nặng để giảm kích thước bundle ban đầu, giúp tải trang cực nhanh
+const ProficiencyLevelView = lazy(() =>
+  import('./components/ProficiencyLevelView').then((m) => ({ default: m.ProficiencyLevelView }))
+);
+const GrammarManager = lazy(() =>
+  import('./components/GrammarManager').then((m) => ({ default: m.GrammarManager }))
+);
+const MockTestView = lazy(() =>
+  import('./components/MockTestView').then((m) => ({ default: m.MockTestView }))
+);
+const StrokeGuideView = lazy(() =>
+  import('./components/StrokeGuideView').then((m) => ({ default: m.StrokeGuideView }))
+);
+const NumbersView = lazy(() =>
+  import('./components/NumbersView').then((m) => ({ default: m.NumbersView }))
+);
+const DatabaseSettingsHub = lazy(() =>
+  import('./components/DatabaseSettingsHub').then((m) => ({ default: m.DatabaseSettingsHub }))
+);
+const OcrScannerModal = lazy(() =>
+  import('./components/OcrScannerModal').then((m) => ({ default: m.OcrScannerModal }))
+);
+
+const ViewLoadingFallback: React.FC = () => (
+  <div className="flex items-center justify-center py-20 text-xs font-mono uppercase tracking-widest text-stone-500">
+    Đang tải...
+  </div>
+);
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -86,16 +108,18 @@ const AppContent: React.FC = () => {
         </div>
 
         {/* Dynamic Views: rendered when activeNav is matched */}
-        {activeNav === 'dashboard' && <Dashboard />}
-        {activeNav === 'levels' && <ProficiencyLevelView />}
-        {activeNav === 'dictionary' && <DictionaryView />}
-        {activeNav === 'vocabulary' && <VocabularyManager />}
-        {activeNav === 'grammar' && <GrammarManager />}
-        {activeNav === 'mocktest' && <MockTestView />}
-        {activeNav === 'aichat' && <AiChatboxView />}
-        {activeNav === 'stroke' && <StrokeGuideView />}
-        {activeNav === 'numbers' && <NumbersView />}
-        {activeNav === 'sheets' && <DatabaseSettingsHub />}
+        <Suspense fallback={<ViewLoadingFallback />}>
+          {activeNav === 'dashboard' && <Dashboard />}
+          {activeNav === 'levels' && <ProficiencyLevelView />}
+          {activeNav === 'dictionary' && <DictionaryView />}
+          {activeNav === 'vocabulary' && <VocabularyManager />}
+          {activeNav === 'grammar' && <GrammarManager />}
+          {activeNav === 'mocktest' && <MockTestView />}
+          {activeNav === 'aichat' && <AiChatboxView />}
+          {activeNav === 'stroke' && <StrokeGuideView />}
+          {activeNav === 'numbers' && <NumbersView />}
+          {activeNav === 'sheets' && <DatabaseSettingsHub />}
+        </Suspense>
       </main>
 
       {/* Persistent floating indicator when a game is in progress and user browses other sections */}
@@ -116,11 +140,15 @@ const AppContent: React.FC = () => {
         </div>
       </footer>
 
-      {/* Global OCR Scanner Modal */}
-      <OcrScannerModal
-        isOpen={isOcrModalOpen}
-        onClose={() => setIsOcrModalOpen(false)}
-      />
+      {/* Global OCR Scanner Modal (chỉ tải chunk khi mở) */}
+      {isOcrModalOpen && (
+        <Suspense fallback={null}>
+          <OcrScannerModal
+            isOpen={isOcrModalOpen}
+            onClose={() => setIsOcrModalOpen(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

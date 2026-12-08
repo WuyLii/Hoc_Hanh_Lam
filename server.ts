@@ -2,6 +2,7 @@ import express from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -21,7 +22,7 @@ import { fetchPublicSpreadsheet } from './src/server/sheetsHelper.ts';
 import { cleanDeduplicateVocab, cleanDeduplicateGrammar } from './src/utils/deduplicate.ts';
 import { matchVocabulary } from './src/utils/searchHelper.ts';
 import { INITIAL_VOCABULARY, INITIAL_GRAMMAR } from './src/data/seedData.ts';
-import { handleTutorAgent } from './src/server/tutorAgent.ts';
+import { handleTutorAgent, handleTutorAgentStream } from './src/server/tutorAgent.ts';
 
 dotenv.config();
 
@@ -175,6 +176,29 @@ async function startServer() {
   app.use(express.json({ limit: '100mb' }));
   app.use(express.urlencoded({ limit: '100mb', extended: true }));
 
+  // Nén Gzip siêu tốc cho JSON lớn (như /api/sync/store) giúp giảm 4-6x dung lượng truyền tải qua mạng
+  app.use((req, res, next) => {
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    if (!acceptEncoding.includes('gzip') || req.path.includes('/stream') || req.path.includes('/events')) {
+      return next();
+    }
+    const origJson = res.json.bind(res);
+    res.json = (body: any) => {
+      try {
+        const jsonStr = JSON.stringify(body);
+        if (jsonStr && jsonStr.length > 1536) {
+          const compressed = zlib.gzipSync(Buffer.from(jsonStr, 'utf-8'), { level: 6 });
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          return res.send(compressed);
+        }
+      } catch {}
+      return origJson(body);
+    };
+    next();
+  });
+
   // 0. Gemini API Keys & Architecture Status
   app.get('/api/gemini/keys-status', (req, res) => {
     try {
@@ -205,6 +229,38 @@ async function startServer() {
     } catch (error: any) {
       console.error('Error in /api/tutor/agent:', error);
       res.status(500).json({ error: error?.message || 'Lỗi xử lý tác vụ Gia sư AI' });
+    }
+  });
+
+  // 1c. Real-time SSE Streaming Tutor Agent (hiển thị chữ ngay sau ~300-500ms)
+  app.post('/api/tutor/agent/stream', async (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof (res as any).flushHeaders === 'function') {
+      (res as any).flushHeaders();
+    }
+
+    const sendEvent = (payload: any) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    try {
+      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+      const finalResult = await handleTutorAgentStream(req.body, req.headers, clientIp, (deltaText) => {
+        sendEvent({ type: 'chunk', text: deltaText });
+      });
+      sendEvent({ type: 'done', data: finalResult });
+    } catch (error: any) {
+      console.error('Error in /api/tutor/agent/stream:', error);
+      sendEvent({ type: 'error', error: error?.message || 'Lỗi xử lý luồng Gia sư AI' });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 
@@ -1052,7 +1108,15 @@ ON CONFLICT (grammar_id) DO UPDATE SET cau_truc = EXCLUDED.cau_truc, giai_thich 
   } else {
     // __dirname is dist/ (after bundle)
     const distPath = __dirname;
-    app.use(express.static(distPath));
+    // Cache dài hạn cho file bundle đã hash của Vite (/assets/*) để tải lại trang gần như 0ms
+    app.use(
+      '/assets',
+      express.static(path.join(distPath, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(express.static(distPath, { maxAge: '1h' }));
     app.get('*', (req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });

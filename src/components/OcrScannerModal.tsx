@@ -15,12 +15,20 @@ import {
   Award,
   Tag,
   RotateCw,
+  FileText,
 } from 'lucide-react';
 import { ttsService } from '../services/ttsService';
 
 interface OcrScannerModalProps {
   isOpen: boolean;
   onClose: () => void;
+}
+
+interface UploadedScanFile {
+  data: string;
+  mimeType: string;
+  name: string;
+  isImage: boolean;
 }
 
 interface ExtractedWord {
@@ -56,7 +64,7 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
   const currentLangInfo = LANGUAGES[currentLanguage];
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [imagesBase64, setImagesBase64] = useState<string[]>([]);
+  const [uploadedFiles, setUploadedFiles] = useState<UploadedScanFile[]>([]);
   const [isScanning, setIsScanning] = useState(false);
   const [isEnriching, setIsEnriching] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -68,34 +76,88 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
 
   if (!isOpen) return null;
 
+  const detectUploadMime = (file: File): string => {
+    if (file.type) return file.type;
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    if (lower.endsWith('.pdf')) return 'application/pdf';
+    if (lower.endsWith('.txt') || lower.endsWith('.md') || lower.endsWith('.csv')) return 'text/plain';
+    return 'application/octet-stream';
+  };
+
+  const readFileAsDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = () => reject(new Error(`Không thể đọc tệp ${file.name}`));
+      reader.readAsDataURL(file);
+    });
+
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
+    const newlyAdded: UploadedScanFile[] = [];
+
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
-      if (file.type.startsWith('image/')) {
+      const lower = file.name.toLowerCase();
+      const isImage = file.type.startsWith('image/');
+      const isSupportedDoc =
+        lower.endsWith('.docx') ||
+        lower.endsWith('.pdf') ||
+        lower.endsWith('.txt') ||
+        lower.endsWith('.md') ||
+        lower.endsWith('.csv') ||
+        file.type === 'application/pdf' ||
+        file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+        file.type.startsWith('text/');
+
+      if (isImage) {
         try {
-          const compressed = await compressImageForAI(file, 1280, 0.75);
-          setImagesBase64((prev) => [...prev, compressed]);
+          const compressed = await compressImageForAI(file, 1800, 0.88);
+          newlyAdded.push({
+            data: compressed,
+            mimeType: 'image/jpeg',
+            name: file.name,
+            isImage: true,
+          });
         } catch (err) {
           console.error('Lỗi khi nén ảnh:', err);
+        }
+      } else if (isSupportedDoc) {
+        try {
+          const dataUrl = await readFileAsDataUrl(file);
+          newlyAdded.push({
+            data: dataUrl,
+            mimeType: detectUploadMime(file),
+            name: file.name,
+            isImage: false,
+          });
+        } catch (err) {
+          console.error('Lỗi đọc tệp tài liệu:', err);
         }
       }
     }
 
+    if (newlyAdded.length > 0) {
+      setUploadedFiles((prev) => [...prev, ...newlyAdded]);
+    } else {
+      setScanError('Vui lòng chọn hình ảnh (JPG/PNG/WEBP) hoặc tệp tài liệu (.docx, .pdf, .txt, .md, .csv).');
+    }
+
     setExtractedWords([]);
     setExtractedGrammars([]);
-    setScanError(null);
+    if (newlyAdded.length > 0) setScanError(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  const handleRemoveImage = (indexToRemove: number) => {
-    setImagesBase64((prev) => prev.filter((_, idx) => idx !== indexToRemove));
+  const handleRemoveFile = (indexToRemove: number) => {
+    setUploadedFiles((prev) => prev.filter((_, idx) => idx !== indexToRemove));
   };
 
   const handleScanImage = async () => {
-    if (imagesBase64.length === 0 || isScanning) return;
+    if (uploadedFiles.length === 0 || isScanning) return;
 
     setIsScanning(true);
     setScanError(null);
@@ -106,7 +168,11 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           language: scanLanguage,
-          images: imagesBase64,
+          files: uploadedFiles.map((f) => ({
+            data: f.data,
+            mimeType: f.mimeType,
+            name: f.name,
+          })),
         }),
       });
 
@@ -115,7 +181,7 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
           throw new Error('Lỗi 405 (Method Not Allowed) từ server Vercel static. Hãy cài đặt biến môi trường GEMINI_API_KEY trên Vercel Dashboard và redeploy lại ứng dụng với file vercel.json!');
         }
         const errJson = await response.json().catch(() => ({}));
-        throw new Error(errJson.error || `Không thể xử lý ảnh (Mã lỗi HTTP ${response.status})`);
+        throw new Error(errJson.error || `Không thể xử lý tài liệu (Mã lỗi HTTP ${response.status})`);
       }
 
       const data = await response.json();
@@ -170,7 +236,7 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
       }
 
       if (!hasData) {
-        setScanError('Không trích xuất được từ vựng/ngữ pháp rõ ràng từ các ảnh. Vui lòng thử lại với ảnh rõ nét hơn.');
+        setScanError('Không trích xuất được từ vựng/ngữ pháp rõ ràng từ tài liệu. Vui lòng thử lại với tệp rõ nội dung hơn.');
       }
     } catch (err: any) {
       setScanError(err.message || 'Lỗi khi thực thi trích xuất OCR');
@@ -364,7 +430,7 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
           <div className="flex items-center gap-2">
             <Camera className="w-5 h-5 text-[#1A1A1A]" />
             <h2 className="text-base font-serif font-black uppercase tracking-tight text-[#1A1A1A]">
-              AI Quét OCR & Phân Tích Trích Xuất ({currentLangInfo.name})
+              AI Quét Tài Liệu (Word .docx / PDF / Ảnh) ({currentLangInfo.name})
             </h2>
           </div>
           <button
@@ -454,56 +520,71 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
               type="file"
               ref={fileInputRef}
               onChange={handleFileChange}
-              accept="image/*"
+              accept="image/*,.docx,.pdf,.txt,.md,.csv,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
               multiple
               className="hidden"
             />
 
-            {imagesBase64.length === 0 ? (
+            {uploadedFiles.length === 0 ? (
               <div
                 onClick={() => fileInputRef.current?.click()}
                 className="p-8 border-2 border-dashed border-[#1A1A1A] bg-white hover:bg-stone-50 cursor-pointer text-center space-y-3"
               >
                 <Upload className="w-8 h-8 text-stone-500 mx-auto" />
                 <h3 className="font-serif font-bold text-sm text-[#1A1A1A]">
-                  Tải lên một hoặc nhiều ảnh sách giáo khoa / bài tập / tài liệu
+                  Tải lên tệp Word (.docx), PDF, TXT hoặc hình ảnh sách giáo khoa / bài tập
                 </h3>
                 <p className="text-[10px] font-mono text-stone-500 uppercase">
-                  Tự động phân tích Từ Vựng & Ngữ Pháp • Phân loại TOPIC, TOEIC/TOPIK/HSK • Tạo Ví Dụ Thực Tế
+                  Đọc chính xác bảng biểu & ảnh trong DOCX • Trích xuất Từ Vựng & Ngữ Pháp • Phân loại TOEIC/TOPIK/HSK
                 </p>
               </div>
             ) : (
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-mono font-bold uppercase text-[#1A1A1A]">
-                    Đã chọn {imagesBase64.length} hình ảnh:
+                    Đã chọn {uploadedFiles.length} tệp tài liệu / hình ảnh:
                   </span>
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
                     className="text-xs font-mono underline text-[#1A1A1A] hover:font-bold"
                   >
-                    + Thêm ảnh khác
+                    + Thêm tệp / ảnh khác
                   </button>
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 max-h-48 overflow-y-auto p-2 border-2 border-[#1A1A1A] bg-white">
-                  {imagesBase64.map((imgSrc, idx) => (
-                    <div key={idx} className="relative border border-[#1A1A1A] bg-stone-100 group h-24 flex items-center justify-center overflow-hidden">
-                      <img src={imgSrc} alt={`Ảnh ${idx + 1}`} className="h-full w-full object-cover" />
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveImage(idx)}
-                        className="absolute top-1 right-1 p-1 bg-rose-600 text-white rounded-none hover:bg-rose-700 shadow"
-                        title="Xóa ảnh này"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                      <span className="absolute bottom-1 left-1 px-1.5 py-0.5 bg-black/70 text-white text-[9px] font-mono">
-                        #{idx + 1}
-                      </span>
-                    </div>
-                  ))}
+                  {uploadedFiles.map((fileItem, idx) => {
+                    const ext = (fileItem.name.split('.').pop() || 'FILE').toUpperCase();
+                    return (
+                      <div key={idx} className="relative border border-[#1A1A1A] bg-stone-100 group h-24 flex items-center justify-center overflow-hidden">
+                        {fileItem.isImage ? (
+                          <img src={fileItem.data} alt={fileItem.name} className="h-full w-full object-cover" />
+                        ) : (
+                          <div className="p-2 flex flex-col items-center justify-center text-center w-full h-full bg-amber-50/70">
+                            <FileText className="w-6 h-6 text-amber-800 mb-1 shrink-0" />
+                            <span className="px-1.5 py-0.5 bg-[#1A1A1A] text-white text-[9px] font-mono font-bold mb-1">
+                              {ext}
+                            </span>
+                            <span className="text-[10px] font-mono text-[#1A1A1A] line-clamp-1 w-full px-1" title={fileItem.name}>
+                              {fileItem.name}
+                            </span>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveFile(idx)}
+                          className="absolute top-1 right-1 p-1 bg-rose-600 text-white rounded-none hover:bg-rose-700 shadow"
+                          title="Xóa tệp này"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                        <span className="absolute bottom-1 left-1 px-1.5 py-0.5 bg-black/70 text-white text-[9px] font-mono">
+                          #{idx + 1}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
 
                 <button
@@ -512,7 +593,7 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
                   className="w-full py-3 border-2 border-[#1A1A1A] bg-[#1A1A1A] text-[#F9F7F2] hover:bg-stone-800 disabled:opacity-50 text-xs font-mono font-bold uppercase tracking-widest editorial-shadow-sm flex items-center justify-center gap-2"
                 >
                   <Sparkles className={`w-4 h-4 ${isScanning ? 'animate-spin' : ''}`} />
-                  <span>{isScanning ? 'AI ĐANG PHÂN TÍCH TỪ VỰNG & NGỮ PHÁP...' : `BẮT ĐẦU TRÍCH XUẤT OCR (${imagesBase64.length} ẢNH)`}</span>
+                  <span>{isScanning ? 'AI ĐANG ĐỌC & PHÂN TÍCH TỪ VỰNG, NGỮ PHÁP...' : `BẮT ĐẦU TRÍCH XUẤT AI (${uploadedFiles.length} TỆP)`}</span>
                 </button>
               </div>
             )}
@@ -708,7 +789,7 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              ttsService.speak(word.tu, currentLanguage);
+                              ttsService.speak(word.tu, word.ngon_ngu || scanLanguage);
                             }}
                             className="p-1.5 border border-[#1A1A1A] hover:bg-[#1A1A1A] hover:text-white transition"
                             title="Nghe phát âm"

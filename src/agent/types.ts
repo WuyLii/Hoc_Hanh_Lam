@@ -143,6 +143,9 @@ export interface TutorAgentRequestBody {
   }>;
   imageBase64?: string;
   imageMime?: string;
+  fileBase64?: string;
+  fileMime?: string;
+  fileName?: string;
   responseLength?: 'short' | 'long';
   appContext?: ClientAppContextSummary;
   customApiKey?: string;

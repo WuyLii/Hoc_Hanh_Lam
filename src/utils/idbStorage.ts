@@ -17,9 +17,16 @@ export interface SyncQueueItem {
   lastError?: string;
 }
 
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
+
 function openDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (cachedDbPromise) {
+    return cachedDbPromise;
+  }
+
+  cachedDbPromise = new Promise((resolve, reject) => {
     if (typeof window === 'undefined' || !window.indexedDB) {
+      cachedDbPromise = null;
       reject(new Error('IndexedDB is not supported in this environment.'));
       return;
     }
@@ -37,13 +44,24 @@ function openDB(): Promise<IDBDatabase> {
     };
 
     request.onsuccess = () => {
-      resolve(request.result);
+      const db = request.result;
+      db.onclose = () => {
+        cachedDbPromise = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        cachedDbPromise = null;
+      };
+      resolve(db);
     };
 
     request.onerror = () => {
+      cachedDbPromise = null;
       reject(request.error || new Error('Failed to open IndexedDB'));
     };
   });
+
+  return cachedDbPromise;
 }
 
 export async function idbGet<T>(key: string, fallback: T): Promise<T> {

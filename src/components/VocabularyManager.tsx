@@ -1,4 +1,4 @@
-import React, { useState, useRef, useMemo } from 'react';
+import React, { useState, useRef, useMemo, useDeferredValue } from 'react';
 import { useApp } from '../context/AppContext';
 import { VocabularyItem, LANGUAGES } from '../types';
 import { GoogleSheetsService } from '../services/googleSheetsService';
@@ -14,7 +14,6 @@ import {
   Upload,
   Sparkles,
   Volume2,
-  Trash2,
   Edit2,
   X,
   AlertCircle,
@@ -33,7 +32,6 @@ export const VocabularyManager: React.FC = () => {
     currentLangVocabulary,
     addVocabulary,
     updateVocabulary,
-    deleteVocabulary,
     batchDeleteVocabulary,
     cleanAllDuplicates,
     batchAddVocabulary,
@@ -51,6 +49,7 @@ export const VocabularyManager: React.FC = () => {
 
   // Search & Filter States
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [searchScope, setSearchScope] = useState<VocabSearchScope>('both');
   const [selectedTopic, setSelectedTopic] = useState('ALL');
   const [selectedLevel, setSelectedLevel] = useState(selectedLevelFilter || 'ALL');
@@ -411,19 +410,19 @@ export const VocabularyManager: React.FC = () => {
 
         if (!matchTopic || !matchLesson || !matchLevel || !matchSrs || !matchRetention) return null;
 
-        const searchRes = matchVocabulary(w, searchQuery, searchScope);
+        const searchRes = matchVocabulary(w, deferredSearchQuery, searchScope);
         if (!searchRes.matches) return null;
 
         return { word: w, score: searchRes.score };
       })
       .filter((entry): entry is { word: VocabularyItem; score: number } => entry !== null);
-  }, [currentLangVocabulary, duplicateWordSet, showOnlyDuplicates, selectedTopic, selectedLesson, selectedLevel, selectedSrsBox, selectedRetentionLevel, searchQuery, searchScope]);
+  }, [currentLangVocabulary, duplicateWordSet, showOnlyDuplicates, selectedTopic, selectedLesson, selectedLevel, selectedSrsBox, selectedRetentionLevel, deferredSearchQuery, searchScope]);
 
   const sortedWords = useMemo(() => {
     return [...scoredWords]
       .sort((a, b) => {
         // Khi người dùng nhập từ khóa tìm kiếm, LUÔN ưu tiên độ khớp chính xác cao nhất lên đầu
-        if (searchQuery.trim() && b.score !== a.score) {
+        if (deferredSearchQuery.trim() && b.score !== a.score) {
           return b.score - a.score;
         }
         if (sortBy === 'alphabetical') return a.word.tu.localeCompare(b.word.tu);
@@ -431,7 +430,7 @@ export const VocabularyManager: React.FC = () => {
         return new Date(b.word.created_at || '').getTime() - new Date(a.word.created_at || '').getTime();
       })
       .map((entry) => entry.word);
-  }, [scoredWords, searchQuery, sortBy]);
+  }, [scoredWords, deferredSearchQuery, sortBy]);
 
   const totalItems = sortedWords.length;
   const isUnlimited = pageSize >= 999999;
@@ -1120,20 +1119,9 @@ export const VocabularyManager: React.FC = () => {
                         <button
                           onClick={() => handleOpenEditModal(word)}
                           className="p-1.5 border border-[#1A1A1A] hover:bg-[#1A1A1A] hover:text-white transition"
-                          title="Edit"
+                          title="Chỉnh sửa từ"
                         >
                           <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => {
-                            if (confirm(`Remove term "${word.tu}"?`)) {
-                              deleteVocabulary(word.word_id);
-                            }
-                          }}
-                          className="p-1.5 border border-[#1A1A1A] hover:bg-rose-900 hover:text-white transition"
-                          title="Delete"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </td>
@@ -1284,20 +1272,9 @@ export const VocabularyManager: React.FC = () => {
                     <button
                       onClick={() => handleOpenEditModal(word)}
                       className="p-1 border border-[#1A1A1A] hover:bg-[#1A1A1A] hover:text-white transition"
-                      title="Edit"
+                      title="Chỉnh sửa từ"
                     >
                       <Edit2 className="w-3 h-3" />
-                    </button>
-                    <button
-                      onClick={() => {
-                        if (confirm(`Remove term "${word.tu}"?`)) {
-                          deleteVocabulary(word.word_id);
-                        }
-                      }}
-                      className="p-1 border border-[#1A1A1A] hover:bg-rose-900 hover:text-white transition"
-                      title="Delete"
-                    >
-                      <Trash2 className="w-3 h-3" />
                     </button>
                   </div>
                 </div>

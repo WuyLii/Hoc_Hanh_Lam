@@ -107,8 +107,133 @@ export interface SearchMatchResult {
   matchType?: 'exact_word' | 'exact_meaning' | 'word_prefix' | 'word_stem' | 'meaning_token' | 'phonetic' | 'chosung' | 'word_contains' | 'meaning_starts' | 'meaning_contains' | 'multi_token';
 }
 
+interface PreparedVocabIndex {
+  tu: string;
+  nghia: string;
+  phien_am: string;
+  wordRaw: string;
+  wordWords: string[];
+  wordWordSet: Set<string>;
+  chosung: string;
+  phoneticClean: string;
+  phoneticWordSet: Set<string>;
+  meaningRaw: string;
+  meaningTokens: string[];
+  meaningTokenSet: Set<string>;
+  meaningWords: string[];
+  meaningWordSet: Set<string>;
+  meaningTone: string;
+  meaningToneWords: string[];
+  meaningToneWordSet: Set<string>;
+  meaningTokensTone: string[];
+  meaningTokenToneSet: Set<string>;
+}
+
+const vocabIndexCache = new WeakMap<VocabularyItem, PreparedVocabIndex>();
+
+function getPreparedVocabIndex(item: VocabularyItem): PreparedVocabIndex {
+  const tu = item.tu || '';
+  const nghia = item.nghia || '';
+  const phien_am = item.phien_am || '';
+  const cached = vocabIndexCache.get(item);
+  if (cached && cached.tu === tu && cached.nghia === nghia && cached.phien_am === phien_am) {
+    return cached;
+  }
+
+  const wordRaw = tu.trim().normalize('NFC').toLowerCase();
+  const wordWords = extractWords(wordRaw);
+  const chosung = getHangulChosung(wordRaw);
+  const phoneticClean = phien_am ? cleanPhonetic(phien_am) : '';
+  const phoneticWords = phoneticClean ? extractWords(phoneticClean) : [];
+
+  const meaningRaw = nghia.trim().normalize('NFC').toLowerCase();
+  const meaningTokens = tokenizeMeaning(nghia).map((t) => t.normalize('NFC'));
+  const meaningWords = extractWords(meaningRaw);
+  const meaningTone = removeVietnameseTones(meaningRaw).toLowerCase();
+  const meaningToneWords = extractWords(meaningTone);
+  const meaningTokensTone = meaningTokens.map((t) => removeVietnameseTones(t).toLowerCase());
+
+  const prepared: PreparedVocabIndex = {
+    tu,
+    nghia,
+    phien_am,
+    wordRaw,
+    wordWords,
+    wordWordSet: new Set(wordWords),
+    chosung,
+    phoneticClean,
+    phoneticWordSet: new Set(phoneticWords),
+    meaningRaw,
+    meaningTokens,
+    meaningTokenSet: new Set(meaningTokens),
+    meaningWords,
+    meaningWordSet: new Set(meaningWords),
+    meaningTone,
+    meaningToneWords,
+    meaningToneWordSet: new Set(meaningToneWords),
+    meaningTokensTone,
+    meaningTokenToneSet: new Set(meaningTokensTone),
+  };
+
+  vocabIndexCache.set(item, prepared);
+  return prepared;
+}
+
+interface PreparedQueryContext {
+  raw: string;
+  qClean: string;
+  qHasAccents: boolean;
+  qWords: string[];
+  qTone: string;
+  accentBoundaryRegex: RegExp | null;
+  toneBoundaryRegex: RegExp | null;
+}
+
+let lastQueryKey = '';
+let lastQueryContext: PreparedQueryContext | null = null;
+
+function getPreparedQueryContext(query: string): PreparedQueryContext {
+  if (query === lastQueryKey && lastQueryContext) {
+    return lastQueryContext;
+  }
+  const qClean = query.trim().normalize('NFC').toLowerCase();
+  const qHasAccents = hasDiacritics(qClean);
+  const qWords = extractWords(qClean);
+  const qTone = qHasAccents ? '' : removeVietnameseTones(qClean).toLowerCase();
+
+  let accentBoundaryRegex: RegExp | null = null;
+  let toneBoundaryRegex: RegExp | null = null;
+
+  if (qClean) {
+    try {
+      if (qHasAccents) {
+        const escaped = qClean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        accentBoundaryRegex = new RegExp(
+          `(^|[^a-z0-9àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ])${escaped}([^a-z0-9àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]|$)`,
+          'i'
+        );
+      } else if (qTone) {
+        const escapedTone = qTone.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        toneBoundaryRegex = new RegExp(`(^|[^a-z0-9])${escapedTone}([^a-z0-9]|$)`, 'i');
+      }
+    } catch (_) {}
+  }
+
+  lastQueryKey = query;
+  lastQueryContext = {
+    raw: query,
+    qClean,
+    qHasAccents,
+    qWords,
+    qTone,
+    accentBoundaryRegex,
+    toneBoundaryRegex,
+  };
+  return lastQueryContext;
+}
+
 /**
- * Ultra-intelligent matcher for vocabulary strictly searching ONLY word (`tu`) and meaning (`nghia`).
+ * Ultra-intelligent & ultra-fast matcher for vocabulary strictly searching ONLY word (`tu`) and meaning (`nghia`).
  *
  * Rules:
  * 1. Dấu (Diacritics): If query has diacritics (e.g. "Bạn"), match MUST strictly respect accents!
@@ -126,21 +251,30 @@ export function matchVocabulary(
     return { matches: true, score: 0 };
   }
 
-  // Normalize Unicode NFC and lowercase
-  const qClean = query.trim().normalize('NFC').toLowerCase();
-  const qHasAccents = hasDiacritics(qClean);
-  const qWords = extractWords(qClean);
+  const qCtx = getPreparedQueryContext(query);
+  const { qClean, qHasAccents, qWords, qTone, accentBoundaryRegex, toneBoundaryRegex } = qCtx;
 
   if (qWords.length === 0 && qClean.length === 0) {
     return { matches: true, score: 0 };
   }
 
-  const wordRaw = (item.tu || '').trim().normalize('NFC').toLowerCase();
-  const wordWords = extractWords(wordRaw);
-
-  const meaningRaw = (item.nghia || '').trim().normalize('NFC').toLowerCase();
-  const meaningTokens = tokenizeMeaning(item.nghia || '').map((t) => t.normalize('NFC'));
-  const meaningWords = extractWords(meaningRaw);
+  const idx = getPreparedVocabIndex(item);
+  const {
+    wordRaw,
+    wordWords,
+    wordWordSet,
+    chosung,
+    phoneticClean,
+    phoneticWordSet,
+    meaningRaw,
+    meaningTokens,
+    meaningTokenSet,
+    meaningWordSet,
+    meaningTone,
+    meaningToneWordSet,
+    meaningTokensTone,
+    meaningTokenToneSet,
+  } = idx;
 
   let wordScore = 0;
   let meaningScore = 0;
@@ -177,15 +311,13 @@ export function matchVocabulary(
       detectedType = 'word_prefix';
     }
     // 1.5. Hangul Chosung match (e.g. "ㅎㄱ" -> "한국")
-    else if (getHangulChosung(wordRaw).startsWith(qClean)) {
+    else if (chosung.startsWith(qClean)) {
       wordScore = 1300;
       detectedType = 'chosung';
     }
     // 1.6. Romaja / Phonetic match on word (e.g. query "chingu" -> phien_am "chin-gu")
-    else if (item.phien_am) {
-      const phoneticClean = cleanPhonetic(item.phien_am);
-      const phoneticWords = extractWords(phoneticClean);
-      if (phoneticClean === qClean || phoneticWords.includes(qClean)) {
+    else if (phoneticClean) {
+      if (phoneticClean === qClean || phoneticWordSet.has(qClean)) {
         wordScore = 1350;
         detectedType = 'phonetic';
       } else if (phoneticClean.startsWith(qClean)) {
@@ -194,12 +326,14 @@ export function matchVocabulary(
       }
     }
     // 1.7. Word contains query as whole token or substring
-    else if (wordWords.includes(qClean)) {
-      wordScore = 1200;
-      detectedType = 'word_contains';
-    } else if (qClean.length >= 2 && wordRaw.includes(qClean)) {
-      wordScore = 900;
-      detectedType = 'word_contains';
+    if (wordScore === 0) {
+      if (wordWordSet.has(qClean)) {
+        wordScore = 1200;
+        detectedType = 'word_contains';
+      } else if (qClean.length >= 2 && wordRaw.includes(qClean)) {
+        wordScore = 900;
+        detectedType = 'word_contains';
+      }
     }
   }
 
@@ -208,110 +342,60 @@ export function matchVocabulary(
   // ==========================================
   if (scope !== 'word' && meaningRaw) {
     if (qHasAccents) {
-      // -------------------------------------------------------------------
-      // 2A. ACCENT-SENSITIVE MODE (User typed "Bạn", "học", "cà phê", "đi")
-      // Strictly respect diacritics! NEVER match against stripped tones!
-      // -------------------------------------------------------------------
-
-      // 2A.1. Exact Full Meaning Match
+      // 2A. ACCENT-SENSITIVE MODE
       if (meaningRaw === qClean) {
         meaningScore = 2000;
         if (!detectedType) detectedType = 'exact_meaning';
-      }
-      // 2A.2. Exact Meaning Token Match (e.g. "đi, bước đi" -> token "đi" matches)
-      else if (meaningTokens.includes(qClean)) {
+      } else if (meaningTokenSet.has(qClean)) {
         meaningScore = 1800;
         if (!detectedType) detectedType = 'meaning_token';
-      }
-      // 2A.3. Multi-word Order-Invariant Match
-      // User typed multiple words with accents, e.g. "thân bạn" or "bạn thân"
-      // Every query word must exist in meaningWords, in ANY order!
-      else if (
+      } else if (
         qWords.length > 1 &&
-        qWords.every((qw) => meaningWords.includes(qw))
+        qWords.every((qw) => meaningWordSet.has(qw))
       ) {
         const isContiguous = meaningRaw.includes(qClean);
         meaningScore = isContiguous ? 1800 : 1650;
         if (!detectedType) detectedType = 'multi_token';
-      }
-      // 2A.4. Single word exact word token in meaning
-      // (e.g. query "bạn" -> meaning "người bạn thân", word "bạn" is an exact word token)
-      else if (qWords.length === 1 && meaningWords.includes(qWords[0])) {
+      } else if (qWords.length === 1 && meaningWordSet.has(qWords[0])) {
         meaningScore = 1600;
         if (!detectedType) detectedType = 'meaning_token';
-      }
-      // 2A.5. Meaning Token Starts With query at word boundary
-      // (e.g. query "bạn" -> meaning token "bạn bè" starts with "bạn ")
-      else if (meaningTokens.some((t) => t.startsWith(qClean + ' '))) {
+      } else if (meaningTokens.some((t) => t.startsWith(qClean + ' '))) {
         meaningScore = 1500;
         if (!detectedType) detectedType = 'meaning_starts';
-      }
-      // 2A.6. Whole-word boundary regex match with exact accents
-      else {
-        try {
-          const escaped = qClean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const boundaryRegex = new RegExp(`(^|[^a-z0-9àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ])${escaped}([^a-z0-9àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]|$)`, 'i');
-          if (boundaryRegex.test(meaningRaw)) {
-            meaningScore = 1200;
-            if (!detectedType) detectedType = 'meaning_contains';
-          }
-        } catch (_) {}
+      } else if (accentBoundaryRegex && accentBoundaryRegex.test(meaningRaw)) {
+        meaningScore = 1200;
+        if (!detectedType) detectedType = 'meaning_contains';
       }
     } else {
-      // -------------------------------------------------------------------
-      // 2B. UNACCENTED MODE (User typed "ban", "di", "hoc" without diacritics)
-      // -------------------------------------------------------------------
-      const qTone = removeVietnameseTones(qClean).toLowerCase();
-      const meaningTone = removeVietnameseTones(meaningRaw).toLowerCase();
-      const meaningToneWords = extractWords(meaningTone);
-      const meaningTokensTone = meaningTokens.map((t) => removeVietnameseTones(t).toLowerCase());
-
-      // 2B.1. Exact Unaccented Full Meaning Match
+      // 2B. UNACCENTED MODE
       if (meaningRaw === qClean) {
         meaningScore = 1900;
         if (!detectedType) detectedType = 'exact_meaning';
       } else if (meaningTone === qTone) {
         meaningScore = 1700;
         if (!detectedType) detectedType = 'exact_meaning';
-      }
-      // 2B.2. Exact Meaning Token Match (e.g. "ban đêm" for query "ban")
-      else if (meaningTokens.includes(qClean)) {
+      } else if (meaningTokenSet.has(qClean)) {
         meaningScore = 1650;
         if (!detectedType) detectedType = 'meaning_token';
-      } else if (meaningTokensTone.includes(qTone)) {
+      } else if (meaningTokenToneSet.has(qTone)) {
         meaningScore = 1500;
         if (!detectedType) detectedType = 'meaning_token';
-      }
-      // 2B.3. Multi-word Order-Invariant Match (unaccented)
-      // e.g. "than ban" matches "nguoi ban than"
-      else if (
+      } else if (
         qWords.length > 1 &&
-        qWords.every((qw) => meaningToneWords.includes(qw))
+        qWords.every((qw) => meaningToneWordSet.has(qw))
       ) {
         const isContiguous = meaningTone.includes(qTone);
         meaningScore = isContiguous ? 1550 : 1400;
         if (!detectedType) detectedType = 'multi_token';
-      }
-      // 2B.4. Single unaccented word token match
-      else if (qWords.length === 1 && meaningToneWords.includes(qWords[0])) {
+      } else if (qWords.length === 1 && meaningToneWordSet.has(qWords[0])) {
         meaningScore = 1350;
         if (!detectedType) detectedType = 'meaning_token';
-      }
-      // 2B.5. Token starts with unaccented query at word boundary
-      else if (meaningTokensTone.some((t) => t.startsWith(qTone + ' '))) {
+      } else if (meaningTokensTone.some((t) => t.startsWith(qTone + ' '))) {
         meaningScore = 1200;
         if (!detectedType) detectedType = 'meaning_starts';
-      }
-      // 2B.6. Whole word boundary match unaccented
-      else {
-        try {
-          const escapedTone = qTone.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const boundaryRegex = new RegExp(`(^|[^a-z0-9])${escapedTone}([^a-z0-9]|$)`, 'i');
-          if (boundaryRegex.test(meaningTone)) {
-            meaningScore = 900;
-            if (!detectedType) detectedType = 'meaning_contains';
-          }
-        } catch (_) {}
+      } else if (toneBoundaryRegex && toneBoundaryRegex.test(meaningTone)) {
+        meaningScore = 900;
+        if (!detectedType) detectedType = 'meaning_contains';
       }
     }
   }
@@ -323,7 +407,6 @@ export function matchVocabulary(
   } else if (scope === 'meaning') {
     finalScore = meaningScore;
   } else {
-    // Both: take max
     finalScore = Math.max(wordScore, meaningScore);
   }
 

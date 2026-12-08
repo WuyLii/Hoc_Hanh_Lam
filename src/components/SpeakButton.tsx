@@ -191,9 +191,9 @@ export const SpeakButton: React.FC<SpeakButtonProps> = ({
       holdTimerRef.current = null;
     }
 
-    // Normal click if released before hold timer
+    // Normal click if released before hold timer — preserve user's chosen speed
     if (!isLongPressRef.current) {
-      handleSpeak(1.0);
+      handleSpeak(activeSpeed);
     }
   };
 

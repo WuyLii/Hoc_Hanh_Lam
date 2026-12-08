@@ -23,7 +23,7 @@ loadPersistentCache();
 
 function savePersistentCache() {
   try {
-    const entries = Array.from(memoryCache.entries()).slice(-100);
+    const entries = Array.from(memoryCache.entries()).slice(-300);
     localStorage.setItem(CACHE_KEY, JSON.stringify(entries));
   } catch (_) {}
 }
@@ -31,6 +31,21 @@ function savePersistentCache() {
 function getCacheKey(query: string, language: LanguageCode): string {
   return `${language}:${query.trim().toLowerCase()}`;
 }
+
+export function getCachedDictionaryResult(
+  query: string,
+  language: LanguageCode
+): DictionaryResult | null {
+  const cacheKey = getCacheKey(query, language);
+  const cached = memoryCache.get(cacheKey);
+  if (!cached) return null;
+  return {
+    ...cached,
+    fromCache: true,
+  };
+}
+
+const inFlightRequests = new Map<string, Promise<DictionaryResult>>();
 
 export async function lookupDictionaryApi(
   query: string,
@@ -47,77 +62,92 @@ export async function lookupDictionaryApi(
     };
   }
 
-  // Resilient fetch with retries & timeout
-  const maxAttempts = 2;
-  let lastError: any = null;
+  // Deduplicate identical in-flight requests
+  if (!forceRefresh && inFlightRequests.has(cacheKey)) {
+    return inFlightRequests.get(cacheKey)!;
+  }
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 45000); // 45s resilient timeout
+  const runRequest = async (): Promise<DictionaryResult> => {
+    const maxAttempts = 2;
+    let lastError: any = null;
 
-    try {
-      const response = await fetch('/api/gemini/dictionary-lookup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query, language, mode, forceRefresh }),
-        signal: controller.signal,
-      });
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 22000);
 
-      clearTimeout(timeoutId);
+      try {
+        const response = await fetch('/api/gemini/dictionary-lookup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query, language, mode, forceRefresh }),
+          signal: controller.signal,
+        });
 
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        const msg = errorData.error || `Lỗi kết nối từ điển (${response.status})`;
-        throw new Error(msg);
-      }
+        clearTimeout(timeoutId);
 
-      const result: DictionaryResult = await response.json();
-      if (result && result.found) {
-        memoryCache.set(cacheKey, result);
-        // Also cache by resulting word
-        if (result.word) {
-          memoryCache.set(getCacheKey(result.word, language), result);
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}));
+          const msg = errorData.error || `Lỗi kết nối từ điển (${response.status})`;
+          const err: any = new Error(msg);
+          err.status = response.status;
+          throw err;
         }
-        savePersistentCache();
-      }
 
-      return result;
-    } catch (err: any) {
-      clearTimeout(timeoutId);
-      lastError = err;
+        const result: DictionaryResult = await response.json();
+        if (result && result.found) {
+          memoryCache.set(cacheKey, result);
+          if (result.word) {
+            memoryCache.set(getCacheKey(result.word, language), result);
+          }
+          savePersistentCache();
+        }
 
-      // If aborted by timeout
-      if (err?.name === 'AbortError') {
-        lastError = new Error('Quá trình tra cứu mất nhiều thời gian do máy chủ AI đang tải cao. Vui lòng bấm "Thử lại ngay" để kết nối lại!');
-      }
+        return result;
+      } catch (err: any) {
+        clearTimeout(timeoutId);
+        lastError = err;
 
-      // If network fetch failed (e.g. TypeError: Failed to fetch)
-      if (err?.message?.includes('Failed to fetch') || err?.message?.includes('NetworkError') || err?.name === 'TypeError') {
-        lastError = new Error('Không thể kết nối đến máy chủ từ điển. Đang thử kết nối lại...');
-      }
+        if (err?.name === 'AbortError') {
+          lastError = new Error('Quá trình tra cứu vượt quá thời gian chờ. Vui lòng bấm "Thử lại ngay"!');
+        } else if (err?.message?.includes('Failed to fetch') || err?.message?.includes('NetworkError') || err?.name === 'TypeError') {
+          lastError = new Error('Không thể kết nối đến máy chủ từ điển. Đang thử kết nối lại...');
+        }
 
-      // If this is the first attempt, wait briefly and retry
-      if (attempt < maxAttempts) {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+        // Do not waste time retrying deterministic 4xx client/quota errors
+        if (err?.status && err.status >= 400 && err.status < 500) {
+          break;
+        }
+
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
       }
     }
-  }
 
-  // If all attempts failed, check if we have any cached partial result
-  if (memoryCache.has(cacheKey)) {
-    return {
-      ...memoryCache.get(cacheKey)!,
-      fromCache: true,
-    };
-  }
+    if (memoryCache.has(cacheKey)) {
+      return {
+        ...memoryCache.get(cacheKey)!,
+        fromCache: true,
+      };
+    }
 
-  // Throw clear friendly error
-  const finalMessage = lastError?.message || 'Không thể tra từ điển lúc này. Vui lòng thử lại sau ít giây!';
-  throw new Error(
-    finalMessage.includes('Failed to fetch')
-      ? 'Không thể kết nối đến máy chủ từ điển. Vui lòng kiểm tra đường truyền mạng hoặc thử lại!'
-      : finalMessage
-  );
+    const finalMessage = lastError?.message || 'Không thể tra từ điển lúc này. Vui lòng thử lại sau ít giây!';
+    throw new Error(
+      finalMessage.includes('Failed to fetch')
+        ? 'Không thể kết nối đến máy chủ từ điển. Vui lòng kiểm tra đường truyền mạng hoặc thử lại!'
+        : finalMessage
+    );
+  };
+
+  const promise = runRequest();
+  if (!forceRefresh) {
+    inFlightRequests.set(cacheKey, promise);
+  }
+  try {
+    return await promise;
+  } finally {
+    inFlightRequests.delete(cacheKey);
+  }
 }
 
 export function getDictionaryHistory(): DictionaryHistoryItem[] {

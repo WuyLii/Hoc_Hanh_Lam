@@ -46,22 +46,36 @@ export const TextbookExtractorModal: React.FC<TextbookExtractorModalProps> = ({ 
 
   if (!isOpen) return null;
 
-  // Handle file upload with automatic image compression for AI
+  // Handle file upload with DOCX/PDF/TXT support and high-resolution image compression for accurate OCR
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     setFileName(file.name);
+    setErrorMsg(null);
 
-    const detectedMime = file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
+    const lowerName = file.name.toLowerCase();
+    let detectedMime = file.type;
+    if (!detectedMime) {
+      if (lowerName.endsWith('.docx')) {
+        detectedMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      } else if (lowerName.endsWith('.pdf')) {
+        detectedMime = 'application/pdf';
+      } else if (lowerName.endsWith('.txt') || lowerName.endsWith('.md') || lowerName.endsWith('.csv')) {
+        detectedMime = 'text/plain';
+      } else {
+        detectedMime = 'image/jpeg';
+      }
+    }
 
     if (file.type.startsWith('image/')) {
       setFileMime('image/jpeg');
       try {
-        const compressedBase64 = await compressImageForAI(file, 1280, 0.75);
+        const compressedBase64 = await compressImageForAI(file, 1800, 0.88);
         setFileBase64(compressedBase64);
       } catch (err) {
         console.error('Lỗi khi nén ảnh sách:', err);
+        setErrorMsg('Không thể xử lý tệp hình ảnh. Vui lòng thử lại.');
       }
     } else {
       setFileMime(detectedMime);
@@ -70,13 +84,16 @@ export const TextbookExtractorModal: React.FC<TextbookExtractorModalProps> = ({ 
         const base64String = reader.result as string;
         setFileBase64(base64String);
       };
+      reader.onerror = () => {
+        setErrorMsg('Không thể đọc tệp đã chọn. Vui lòng thử lại.');
+      };
       reader.readAsDataURL(file);
     }
   };
 
   const handleRunExtraction = async () => {
     if (!fileBase64 && !rawText.trim()) {
-      setErrorMsg('Vui lòng tải lên tệp sách (PDF/Ảnh) hoặc dán nội dung văn bản sách để AI phân tích.');
+      setErrorMsg('Vui lòng tải lên tệp tài liệu (Word .docx / PDF / TXT / Ảnh) hoặc dán nội dung văn bản sách để AI phân tích.');
       return;
     }
 
@@ -233,7 +250,7 @@ export const TextbookExtractorModal: React.FC<TextbookExtractorModalProps> = ({ 
                   <span>Hướng dẫn tính năng:</span>
                 </div>
                 <p className="text-xs sm:text-sm font-serif text-stone-700 leading-relaxed">
-                  Tải lên tệp sách giáo khoa (PDF như <em>Tiếng Hàn Tổng hợp Sơ cấp 1, HSK Standard Course, English Grammar in Use</em>...) hoặc dán nội dung văn bản. AI sẽ tự động phân tích toàn bộ cuốn sách, lọc ra danh sách <strong>Từ vựng</strong> và <strong>Cấu trúc Ngữ pháp</strong> chuẩn xác kèm ví dụ, nghĩa tiếng Việt và cấp độ để bạn nhập trực tiếp vào ứng dụng!
+                  Tải lên tệp tài liệu hoặc giáo trình (<strong>Word .docx</strong>, <strong>PDF</strong>, <strong>TXT/CSV</strong>, ảnh chụp trang sách...) hoặc dán nội dung văn bản. AI đọc nguyên vẹn cả bảng biểu, tiêu đề bài học lẫn ảnh nhúng trong file Word để lọc ra <strong>Từ vựng</strong> và <strong>Cấu trúc Ngữ pháp</strong> chính xác cao kèm phiên âm và ví dụ!
                 </p>
               </div>
 
@@ -242,17 +259,26 @@ export const TextbookExtractorModal: React.FC<TextbookExtractorModalProps> = ({ 
                 {/* File Upload */}
                 <div className="space-y-2">
                   <label className="text-xs font-mono font-bold uppercase text-[#1A1A1A] block">
-                    1. Tải lên tệp sách (PDF, Ảnh chụp trang sách):
+                    1. Tải lên tệp tài liệu (Word .docx, PDF, TXT, Ảnh chụp):
                   </label>
                   <label className="border-2 border-dashed border-[#1A1A1A] bg-white hover:bg-stone-50 p-6 flex flex-col items-center justify-center text-center cursor-pointer transition h-48">
-                    <Upload className="w-8 h-8 text-stone-600 mb-2" />
-                    <span className="text-sm font-serif font-bold text-[#1A1A1A]">
-                      {fileName ? `Đã chọn: ${fileName}` : 'Nhấn để tải lên tệp PDF hoặc hình ảnh'}
+                    {fileName ? (
+                      <FileText className="w-8 h-8 text-amber-700 mb-2" />
+                    ) : (
+                      <Upload className="w-8 h-8 text-stone-600 mb-2" />
+                    )}
+                    <span className="text-sm font-serif font-bold text-[#1A1A1A] break-all">
+                      {fileName ? `Đã chọn: ${fileName}` : 'Nhấn để tải lên tệp Word (.docx), PDF, TXT hoặc Ảnh'}
                     </span>
                     <span className="text-[10px] font-mono text-stone-500 mt-1">
-                      Hỗ trợ PDF, PNG, JPG (Sách giáo trình, tài liệu học)
+                      Hỗ trợ DOCX (cả bảng & ảnh nhúng), PDF, TXT, MD, CSV, PNG, JPG
                     </span>
-                    <input type="file" accept=".pdf,image/*" onChange={handleFileUpload} className="hidden" />
+                    <input
+                      type="file"
+                      accept=".docx,.pdf,.txt,.md,.csv,image/*,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                      onChange={handleFileUpload}
+                      className="hidden"
+                    />
                   </label>
                   {fileName && (
                     <button
