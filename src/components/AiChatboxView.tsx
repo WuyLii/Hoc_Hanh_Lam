@@ -698,7 +698,7 @@ export const AiChatboxView: React.FC = () => {
                 </span>
               </div>
               <p className="text-[11px] font-mono text-stone-600 hidden sm:block">
-                Hỗ trợ học thuật chuyên sâu & Định tuyến tác vụ học tập tức thì
+                Giải đáp ngôn ngữ, ngữ pháp, từ vựng và đọc tài liệu thông minh
               </p>
             </div>
           </div>
@@ -833,11 +833,8 @@ export const AiChatboxView: React.FC = () => {
                                 <div className="flex items-center justify-between text-xs font-mono font-bold text-amber-900">
                                   <div className="flex items-center gap-1.5">
                                     <PlusCircle className="w-4 h-4 text-amber-800" />
-                                    <span>YÊU CẦU XÁC NHẬN GHI DỮ LIỆU (TIER 1)</span>
+                                    <span>XÁC NHẬN LƯU VÀO SỔ HỌC TẬP</span>
                                   </div>
-                                  <span className="text-[10px] px-1.5 py-0.5 border border-amber-800 bg-amber-100 font-bold uppercase">
-                                    {action.actionId}
-                                  </span>
                                 </div>
 
                                 {action.actionId === 'add_vocabulary' && (
@@ -922,27 +919,20 @@ export const AiChatboxView: React.FC = () => {
                             );
                           }
 
-                          // 3. T2 ACTION (Cảnh báo nhạy cảm / Cấm tự động thực thi)
+                          // 3. T2 ACTION (Cảnh báo bảo vệ dữ liệu)
                           if (action.tier === 'T2') {
                             return (
                               <div
                                 key={action.id}
-                                className="w-full p-3 border-2 border-red-800 bg-red-50 text-red-950 shadow-[3px_3px_0px_#991b1b] space-y-2 rounded-sm"
+                                className="w-full p-3 border-2 border-red-800 bg-red-50 text-red-950 shadow-[3px_3px_0px_#991b1b] space-y-1.5 rounded-sm"
                               >
                                 <div className="flex items-center gap-2 text-xs font-mono font-bold text-red-900">
                                   <ShieldAlert className="w-4 h-4 text-red-700 shrink-0" />
-                                  <span>BẢO VỆ DỮ LIỆU AN TOÀN (TIER 2 - KHÔNG TỰ THỰC THI)</span>
+                                  <span>BẢO VỆ DỮ LIỆU HỌC TẬP</span>
                                 </div>
                                 <p className="font-serif text-xs text-red-900">
-                                  Để đảm bảo không mất mát dữ liệu do hiểu lầm, Gia sư AI không bao giờ tự ý xóa dữ liệu hoặc ghi đè đám mây. Bạn hãy tự tay thực hiện trong mục Cài đặt.
+                                  Để tránh mất mát dữ liệu ngoài ý muốn, Gia sư AI không hỗ trợ tự động xóa hoặc đặt lại dữ liệu học tập.
                                 </p>
-                                <button
-                                  onClick={() => handleRunAction(msg.id, action)}
-                                  className="px-3 py-1.5 bg-red-800 text-white hover:bg-red-900 font-mono text-xs font-bold flex items-center gap-1.5 transition border border-red-950"
-                                >
-                                  <Settings className="w-3.5 h-3.5" />
-                                  <span>Mở Trung tâm Cài đặt & Dữ liệu</span>
-                                </button>
                               </div>
                             );
                           }

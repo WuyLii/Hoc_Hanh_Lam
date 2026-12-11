@@ -711,8 +711,8 @@ export const DuplicateGrammarModal: React.FC<DuplicateGrammarModalProps> = ({
 
               <p className="text-xs font-mono text-stone-700 leading-relaxed">
                 {confirmPending === 'selected'
-                  ? `Bạn có chắc chắn muốn xóa vĩnh viễn ${selectedForDeletion.size} cấu trúc ngữ pháp trùng lặp đã chọn khỏi bộ nhớ, IndexedDB, Máy chủ và Supabase Cloud?`
-                  : `Bạn có chắc chắn muốn hệ thống TỰ ĐỘNG giữ lại bản đầy đủ nhất của mỗi nhóm và xóa sạch tất cả ${totalExcessItems} bản sao trùng lặp?`}
+                  ? `Bạn có chắc chắn muốn xóa ${selectedForDeletion.size} cấu trúc ngữ pháp trùng lặp đã chọn khỏi danh sách ngữ pháp?`
+                  : `Bạn có chắc chắn muốn hệ thống tự động giữ lại bản đầy đủ nhất của mỗi nhóm và xóa ${totalExcessItems} bản sao trùng lặp?`}
               </p>
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-stone-200">

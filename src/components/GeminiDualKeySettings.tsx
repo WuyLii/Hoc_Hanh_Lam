@@ -185,7 +185,7 @@ export const GeminiDualKeySettings: React.FC = () => {
               Chat streaming &amp; giải đáp ngoại ngữ — chia tải xen kẽ cả 2 model miễn phí để nhân đôi số lượt gọi mỗi ngày:
             </p>
             <ul className="text-[11px] space-y-1.5 font-mono text-emerald-900 bg-white/80 p-2.5 border border-emerald-200">
-              <li>• <strong>2 lượt chính:</strong> gemini-3.1-flash-lite</li>
+              <li>• <strong>2 lượt chính:</strong> gemini-3.5-flash-lite</li>
               <li>• <strong>1 lượt xen kẽ:</strong> gemini-4-hydrogen</li>
               <li>• <strong>Dự phòng:</strong> Tự đảo chiều 429/503</li>
             </ul>
@@ -206,7 +206,7 @@ export const GeminiDualKeySettings: React.FC = () => {
               Tra từ điển AI, Tạo ví dụ &amp; Bổ sung song ngữ Anh ⇄ Hàn (gọi tần suất cao):
             </p>
             <ul className="text-[11px] space-y-1.5 font-mono text-amber-900 bg-white/80 p-2.5 border border-amber-200">
-              <li>• <strong>Chính:</strong> gemini-3.1-flash-lite</li>
+              <li>• <strong>Chính:</strong> gemini-3.5-flash-lite</li>
               <li>• <strong>Dự phòng:</strong> gemini-4-hydrogen</li>
               <li>• <strong>Bộ đệm:</strong> Kho từ nội bộ 0 quota</li>
             </ul>
@@ -227,8 +227,8 @@ export const GeminiDualKeySettings: React.FC = () => {
               Quét OCR ảnh/DOCX/PDF, Bóc tách sách giáo khoa, Tạo đề thi AI, Chấm nhật ký &amp; Nhập vai:
             </p>
             <ul className="text-[11px] space-y-1.5 font-mono text-purple-900 bg-white/80 p-2.5 border border-purple-200">
-              <li>• <strong>Chính:</strong> gemini-4-hydrogen</li>
-              <li>• <strong>Dự phòng:</strong> gemini-3.1-flash-lite</li>
+              <li>• <strong>Chính:</strong> gemini-3.5-flash-lite</li>
+              <li>• <strong>Dự phòng:</strong> gemini-4-hydrogen</li>
               <li>• <strong>Phân tải:</strong> X2 qua 2 API Key</li>
             </ul>
             <div className="text-[10px] font-mono text-purple-800 bg-purple-100/70 px-2 py-1">

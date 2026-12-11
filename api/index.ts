@@ -148,8 +148,17 @@ let memoryStore: Record<string, any> = {
   lastUpdated: new Date().toISOString(),
 };
 
-// 0. Gemini API Keys & Architecture Status
-app.get('/api/gemini/keys-status', (req, res) => {
+const requireAdminAccess = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const adminToken = process.env.ADMIN_API_TOKEN;
+  const provided = String(req.headers['x-admin-token'] || '');
+  if (!adminToken || provided !== adminToken) {
+    return res.status(404).json({ error: 'Endpoint not found' });
+  }
+  next();
+};
+
+// 0. Gemini API Keys & Architecture Status (Admin-only)
+app.get('/api/gemini/keys-status', requireAdminAccess, (req, res) => {
   try {
     const status = getKeysStatus({ headers: req.headers });
     res.json(status);
@@ -221,7 +230,7 @@ app.post('/api/sync/store', (req, res) => {
   }
 });
 
-app.post('/api/sync/clear-all', (req, res) => {
+app.post('/api/sync/clear-all', requireAdminAccess, (req, res) => {
   try {
     memoryStore = {
       vocabulary: [],
@@ -494,7 +503,11 @@ app.post('/api/gemini/fill-missing-bilingual', async (req, res) => {
 // 7.5. Deep Academic Bilingual Dictionary Lookup (2 Dedicated Isolated Models)
 app.post('/api/gemini/dictionary-lookup', async (req, res) => {
   try {
-    const result = await handleDictionaryLookup(req.body, req.headers, memoryStore.vocabulary);
+    const rawQuery = String(req.body?.query ?? req.body?.word ?? req.body?.term ?? '').trim();
+    if (!rawQuery) {
+      return res.status(400).json({ error: 'Từ khóa tra cứu không được để trống' });
+    }
+    const result = await handleDictionaryLookup({ ...req.body, query: rawQuery }, req.headers, memoryStore.vocabulary);
     res.json(result);
   } catch (error: any) {
     console.error('Error in Vercel API /api/gemini/dictionary-lookup:', error);
@@ -782,14 +795,14 @@ app.put('/api/user', (req, res) => {
   }
 });
 
-// Database SQL Schema & Export Endpoints
-app.get('/api/database/sql-schema', (_req, res) => {
+// Database SQL Schema & Export Endpoints (Admin-only)
+app.get('/api/database/sql-schema', requireAdminAccess, (_req, res) => {
   const schemaSql = `CREATE TABLE IF NOT EXISTS vocabulary (word_id VARCHAR(100) PRIMARY KEY, tu VARCHAR(255) NOT NULL, nghia TEXT NOT NULL, phien_am VARCHAR(255), loai_tu VARCHAR(100), vi_du TEXT, vi_du_dich TEXT, nghia_tieng_han TEXT, nghia_tieng_anh TEXT, ngon_ngu VARCHAR(10) NOT NULL DEFAULT 'en', chu_de VARCHAR(100), cap_do VARCHAR(100));\nCREATE TABLE IF NOT EXISTS grammar (grammar_id VARCHAR(100) PRIMARY KEY, cau_truc VARCHAR(255) NOT NULL, giai_thich TEXT NOT NULL, vi_du TEXT, vi_du_dich TEXT, ngon_ngu VARCHAR(10) NOT NULL DEFAULT 'en', cap_do VARCHAR(100), chu_de VARCHAR(100));\n`;
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.send(schemaSql);
 });
 
-app.post('/api/database/export-sql', (_req, res) => {
+app.post('/api/database/export-sql', requireAdminAccess, (_req, res) => {
   try {
     const vocab = memoryStore.vocabulary || [];
     const grammar = memoryStore.grammar || [];
@@ -811,7 +824,7 @@ app.post('/api/database/export-sql', (_req, res) => {
 });
 
 app.all('/api/*', (req, res) => {
-  res.status(404).json({ error: 'Endpoint not found on Vercel API' });
+  res.status(404).json({ error: 'Endpoint not found' });
 });
 
 export default app;

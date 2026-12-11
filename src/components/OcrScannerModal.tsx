@@ -177,11 +177,15 @@ export const OcrScannerModal: React.FC<OcrScannerModalProps> = ({ isOpen, onClos
       });
 
       if (!response.ok) {
-        if (response.status === 405) {
-          throw new Error('Lỗi 405 (Method Not Allowed) từ server Vercel static. Hãy cài đặt biến môi trường GEMINI_API_KEY trên Vercel Dashboard và redeploy lại ứng dụng với file vercel.json!');
+        if (response.status === 405 || response.status === 413) {
+          throw new Error(
+            response.status === 413
+              ? 'Tệp tải lên quá lớn. Vui lòng chọn tệp nhỏ hơn hoặc tách thành từng phần nhỏ hơn.'
+              : 'Dịch vụ phân tích ảnh hiện tạm gián đoạn. Vui lòng thử lại sau ít phút.'
+          );
         }
         const errJson = await response.json().catch(() => ({}));
-        throw new Error(errJson.error || `Không thể xử lý tài liệu (Mã lỗi HTTP ${response.status})`);
+        throw new Error(errJson.error || 'Không thể xử lý tài liệu lúc này. Vui lòng thử lại.');
       }
 
       const data = await response.json();

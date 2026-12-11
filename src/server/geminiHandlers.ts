@@ -106,8 +106,20 @@ export function createGenAIInstance(apiKey: string): GoogleGenAI {
 // BỘ TỐI ƯU TỐC ĐỘ GỌI AI: CIRCUIT BREAKER, TIMEOUT & CHUẨN HÓA CONFIG
 // =========================================================================
 const unhealthyModelUntil = new Map<string, number>();
+const dailyExhaustedUntil = new Map<string, number>();
+
+function isModelDailyExhausted(keyId: string, model: string): boolean {
+  const until = dailyExhaustedUntil.get(`${keyId}:${model}`);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    dailyExhaustedUntil.delete(`${keyId}:${model}`);
+    return false;
+  }
+  return true;
+}
 
 function isModelCoolingDown(keyId: string, model: string): boolean {
+  if (isModelDailyExhausted(keyId, model)) return true;
   const until = unhealthyModelUntil.get(`${keyId}:${model}`);
   if (!until) return false;
   if (Date.now() >= until) {
@@ -117,18 +129,47 @@ function isModelCoolingDown(keyId: string, model: string): boolean {
   return true;
 }
 
+function summarizeGeminiErr(err: any): string {
+  const msg = String(err?.message || err || '');
+  if (msg.includes('PerDay') || msg.includes('GenerateRequestsPerDay')) return '429 Daily Quota Exhausted';
+  if (msg.includes('PerMinute') || msg.includes('GenerateRequestsPerMinute')) return '429 RPM Limit';
+  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota')) return '429 Quota Limit';
+  if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand') || msg.includes('overloaded')) return '503 High Demand';
+  if (msg.includes('404') || msg.includes('NOT_FOUND')) return '404 Not Found';
+  if (msg.includes('Timeout')) return msg;
+  return msg.slice(0, 140);
+}
+
 function markModelUnhealthy(keyId: string, model: string, err: any) {
   const msg = String(err?.message || err || '');
+  const mapKey = `${keyId}:${model}`;
   // 404 model not found -> cool down 10 minutes
   if (msg.includes('404') || msg.includes('NOT_FOUND') || msg.includes('not found')) {
-    unhealthyModelUntil.set(`${keyId}:${model}`, Date.now() + 10 * 60 * 1000);
+    unhealthyModelUntil.set(mapKey, Date.now() + 10 * 60 * 1000);
+  } else if (msg.includes('PerDay') || msg.includes('GenerateRequestsPerDay')) {
+    // Free-tier daily quota exhausted -> skip this model for 60 minutes so we don't spam 429 or break 503 retries
+    dailyExhaustedUntil.set(mapKey, Date.now() + 60 * 60 * 1000);
   } else if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota')) {
-    // Free-tier RPM/RPD rate limit -> cool down 90 seconds so remaining model takes over immediately
-    unhealthyModelUntil.set(`${keyId}:${model}`, Date.now() + 90 * 1000);
+    // Free-tier RPM rate limit -> cool down 60 seconds so remaining model takes over immediately
+    unhealthyModelUntil.set(mapKey, Date.now() + 60 * 1000);
   } else if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand') || msg.includes('overloaded')) {
-    // Transient server overload -> cool down 45 seconds
-    unhealthyModelUntil.set(`${keyId}:${model}`, Date.now() + 45 * 1000);
+    // Transient server overload -> cool down 25 seconds
+    unhealthyModelUntil.set(mapKey, Date.now() + 25 * 1000);
   }
+}
+
+/**
+ * Sắp xếp thứ tự model tối ưu:
+ * - Ưu tiên model khỏe mạnh trước, sau đó model cooldown tạm thời (503/RPM).
+ * - Bỏ qua hoàn toàn model đã hết hạn mức ngày (daily quota) nếu vẫn còn model khả dụng khác.
+ */
+function selectOrderedModels<T>(keyId: string, candidates: T[], getModel: (item: T) => string): T[] {
+  const nonDaily = candidates.filter((item) => !isModelDailyExhausted(keyId, getModel(item)));
+  const pool = nonDaily.length > 0 ? nonDaily : candidates;
+  return [
+    ...pool.filter((item) => !isModelCoolingDown(keyId, getModel(item))),
+    ...pool.filter((item) => isModelCoolingDown(keyId, getModel(item))),
+  ];
 }
 
 /**
@@ -144,7 +185,7 @@ function buildFastModelConfig(model: string, baseConfig?: any, highAccuracyMode 
     cfg.thinkingConfig = restThinking;
   }
 
-  if (model === 'gemini-3.1-flash-lite') {
+  if (model === 'gemini-3.5-flash-lite' || model === 'gemini-3.1-flash-lite') {
     cfg.thinkingConfig = {
       thinkingLevel: highAccuracyMode ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
     };
@@ -194,7 +235,7 @@ export function getGenAI(options?: { customApiKey?: string; customApiKey2?: stri
 }
 
 export function formatGeminiError(err: any): string {
-  if (!err) return 'Hệ thống AI tạm thời chưa phản hồi. Vui lòng thử lại!';
+  if (!err) return 'Hệ thống AI tạm thời chưa phản hồi. Vui lòng thử lại sau ít giây!';
   const rawStr = typeof err === 'string' ? err : err?.message || JSON.stringify(err);
 
   if (
@@ -203,7 +244,7 @@ export function formatGeminiError(err: any): string {
     rawStr.includes('403') ||
     rawStr.includes('Forbidden')
   ) {
-    return 'Khóa API Gemini (GEMINI_API_KEY) gặp lỗi phân quyền (403 Permission Denied). Nếu dùng trên Vercel, hãy đảm bảo đã cấu hình đúng GEMINI_API_KEY và GEMINI_API_KEY_2 trong Environment Variables.';
+    return 'Dịch vụ AI hiện tạm thời không khả dụng. Vui lòng thử lại sau ít phút!';
   }
 
   if (
@@ -214,7 +255,7 @@ export function formatGeminiError(err: any): string {
     rawStr.includes('rate limit') ||
     rawStr.includes('limit: 0')
   ) {
-    return 'Hệ thống AI đã kích hoạt chuyển đổi giữa 2 mã nguồn API nhưng tất cả đều đang chạm giới hạn tần suất (Quota / Rate Limit - Lỗi 429). Vui lòng đợi 30–45 giây rồi thử lại!';
+    return 'Hệ thống AI đang có nhiều lượt sử dụng cùng lúc. Vui lòng đợi 30–45 giây rồi thử lại!';
   }
 
   if (
@@ -224,11 +265,11 @@ export function formatGeminiError(err: any): string {
     rawStr.includes('overloaded') ||
     rawStr.includes('Deadline')
   ) {
-    return 'Hệ thống máy chủ AI đang quá tải tạm thời (Lỗi 503 High Demand). Vui lòng bấm nút "Thử Lại" sau ít giây!';
+    return 'Hệ thống AI đang quá tải tạm thời. Vui lòng bấm thử lại sau ít giây!';
   }
 
   if (rawStr.includes('GEMINI_API_KEY')) {
-    return 'Chưa cấu hình GEMINI_API_KEY hoặc GEMINI_API_KEY_2 hợp lệ trên môi trường Vercel/Máy chủ.';
+    return 'Dịch vụ AI đang tạm bảo trì. Vui lòng thử lại sau ít phút!';
   }
 
   try {
@@ -236,9 +277,9 @@ export function formatGeminiError(err: any): string {
     if (parsedErr?.error?.message) {
       const msg = parsedErr.error.message;
       if (msg.includes('Quota') || msg.includes('quota') || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-        return 'Hệ thống AI vừa chạm giới hạn số lượt gửi (Quota / Rate Limit - Lỗi 429). Vui lòng đợi 30 giây rồi thử lại!';
+        return 'Hệ thống AI đang có nhiều lượt truy cập. Vui lòng đợi 30 giây rồi thử lại!';
       }
-      return msg;
+      return 'Hệ thống AI đang xử lý chậm hoặc quá tải. Vui lòng bấm thử lại!';
     }
   } catch (_) {}
 
@@ -284,9 +325,11 @@ export async function executeWithDualKeyFailover<T>(
     );
   };
 
-  for (let round = 0; round < 2; round++) {
+  const backoffScheduleMs = [0, 600, 1400, 2600];
+  for (let round = 0; round < backoffScheduleMs.length; round++) {
     if (round > 0) {
-      await new Promise((r) => setTimeout(r, 900));
+      const jitter = Math.floor(Math.random() * 250);
+      await new Promise((r) => setTimeout(r, backoffScheduleMs[round] + jitter));
     }
 
     for (let i = 0; i < keySequence.length; i++) {
@@ -297,7 +340,6 @@ export async function executeWithDualKeyFailover<T>(
         hasFailedOver = true;
         keyStats.failoversCount++;
         keyStats.lastFailoverTime = new Date().toISOString();
-        console.warn(`[DUAL-KEY AUTO-FAILOVER] Chuyển đổi dự phòng sang ${item.name} (vòng ${round + 1}) cho tác vụ "${taskName}".`);
       }
 
       try {
@@ -317,8 +359,7 @@ export async function executeWithDualKeyFailover<T>(
         };
       } catch (err: any) {
         lastError = err;
-        const errMsg = err?.message || String(err);
-        console.warn(`[DUAL-KEY EXECUTION] Lỗi khi gọi bằng ${item.name} (${item.masked}):`, errMsg);
+        console.warn(`[DUAL-KEY] ${item.id} (${taskName}, vòng ${round + 1}): ${summarizeGeminiErr(err)}`);
 
         if (i < keySequence.length - 1) {
           await new Promise((r) => setTimeout(r, 80));
@@ -326,7 +367,7 @@ export async function executeWithDualKeyFailover<T>(
       }
     }
 
-    // Chỉ thử lại thêm 1 vòng với độ trễ nhẹ nếu toàn bộ gặp lỗi quá tải 503 tạm thời
+    // Thử lại với backoff nhẹ nếu toàn bộ gặp lỗi quá tải 503 tạm thời
     if (!isTransientOverload(lastError)) {
       break;
     }
@@ -355,8 +396,8 @@ export interface DedicatedModelConfig {
 export const DEDICATED_TUTOR_MODELS: DedicatedModelConfig[] = [
   {
     id: 'tutor-1',
-    name: 'Gia sư AI 1 (Gemini 3.1 Flash Lite Siêu Tốc)',
-    model: 'gemini-3.1-flash-lite',
+    name: 'Gia sư AI 1 (Gemini 3.5 Flash Lite Siêu Tốc)',
+    model: 'gemini-3.5-flash-lite',
     description: 'Chuyên gia Phân tích Sư phạm Ngôn ngữ & Phản hồi Tốc độ tối đa',
   },
   {
@@ -377,7 +418,7 @@ export async function callGeminiTutorAlternating(
 ) {
   const currentTurn = typeof requestedTurn === 'number' ? requestedTurn : globalTutorTurnCounter++;
   // Phân tải thông minh tỷ lệ 2:1 trên tài khoản Free:
-  // 2 lượt đầu dùng gemini-3.1-flash-lite (hạn mức free lớn nhất), lượt thứ 3 dùng gemini-4-hydrogen để tận dụng trọn vẹn cả 2 bucket quota miễn phí.
+  // 2 lượt đầu dùng gemini-3.5-flash-lite (hạn mức free lớn nhất & ổn định nhất), lượt thứ 3 dùng gemini-4-hydrogen nếu đang khỏe mạnh.
   const preferHydrogenThisTurn = Math.abs(currentTurn) % 3 === 2;
   const tutorSequence = preferHydrogenThisTurn
     ? [DEDICATED_TUTOR_MODELS[1], DEDICATED_TUTOR_MODELS[0]]
@@ -390,11 +431,8 @@ export async function callGeminiTutorAlternating(
       let lastModelError: any = null;
       const triedModels = new Set<string>();
 
-      // Lọc model khỏe mạnh trước, nếu tất cả đang cooldown thì vẫn thử theo thứ tự
-      const healthyFirst = [
-        ...tutorSequence.filter((t) => !isModelCoolingDown(keyInfo.id, t.model)),
-        ...tutorSequence.filter((t) => isModelCoolingDown(keyInfo.id, t.model)),
-      ];
+      // Bỏ qua model đã hết hạn mức ngày nếu vẫn còn model khả dụng khác
+      const healthyFirst = selectOrderedModels(keyInfo.id, tutorSequence, (t) => t.model);
 
       for (const tutor of healthyFirst) {
         if (triedModels.has(tutor.model)) continue;
@@ -427,7 +465,7 @@ export async function callGeminiTutorAlternating(
         } catch (err: any) {
           lastModelError = err;
           markModelUnhealthy(keyInfo.id, tutor.model, err);
-          console.warn(`[TUTOR AI] Model ${tutor.model} gặp lỗi, chuyển nhanh sang dự phòng:`, err?.message || err);
+          console.warn(`[TUTOR AI] ${tutor.model}: ${summarizeGeminiErr(err)}`);
         }
       }
 
@@ -457,7 +495,7 @@ export async function callGeminiTutorAlternatingStream(
   requestedTurn?: number
 ) {
   const currentTurn = typeof requestedTurn === 'number' ? requestedTurn : globalTutorTurnCounter++;
-  // Phân tải xen kẽ 2:1 giữa gemini-3.1-flash-lite và gemini-4-hydrogen để nhân đôi dung lượng Free Tier
+  // Phân tải xen kẽ 2:1 giữa gemini-3.5-flash-lite và gemini-4-hydrogen để nhân đôi dung lượng Free Tier
   const preferHydrogenThisTurn = Math.abs(currentTurn) % 3 === 2;
   const tutorSequence = preferHydrogenThisTurn
     ? [DEDICATED_TUTOR_MODELS[1], DEDICATED_TUTOR_MODELS[0]]
@@ -470,10 +508,7 @@ export async function callGeminiTutorAlternatingStream(
       let lastModelError: any = null;
       const triedModels = new Set<string>();
 
-      const healthyFirst = [
-        ...tutorSequence.filter((t) => !isModelCoolingDown(keyInfo.id, t.model)),
-        ...tutorSequence.filter((t) => isModelCoolingDown(keyInfo.id, t.model)),
-      ];
+      const healthyFirst = selectOrderedModels(keyInfo.id, tutorSequence, (t) => t.model);
 
       for (const tutor of healthyFirst) {
         if (triedModels.has(tutor.model)) continue;
@@ -518,7 +553,7 @@ export async function callGeminiTutorAlternatingStream(
         } catch (err: any) {
           lastModelError = err;
           markModelUnhealthy(keyInfo.id, tutor.model, err);
-          console.warn(`[TUTOR AI STREAM] Model ${tutor.model} gặp lỗi:`, err?.message || err);
+          console.warn(`[TUTOR AI STREAM] ${tutor.model}: ${summarizeGeminiErr(err)}`);
           // Nếu đã phát một phần chữ ra client, không retry lặp lại để tránh trộn 2 câu trả lời
           if (emittedAny) {
             throw err;
@@ -546,8 +581,8 @@ export async function callGeminiTutorAlternatingStream(
 export const DEDICATED_DICTIONARY_MODELS: DedicatedModelConfig[] = [
   {
     id: 'dict-ai-1',
-    name: 'Từ điển AI 1 (Gemini 3.1 Flash Lite Siêu Tốc)',
-    model: 'gemini-3.1-flash-lite',
+    name: 'Từ điển AI 1 (Gemini 3.5 Flash Lite Siêu Tốc)',
+    model: 'gemini-3.5-flash-lite',
     description: 'Chuyên gia Đại từ điển Học thuật Siêu Tốc, IPA & Hán Việt',
   },
   {
@@ -566,7 +601,7 @@ export async function callGeminiDictionaryAlternating(
   config?: any
 ) {
   const currentTurn = globalDictionaryTurnCounter++;
-  // Luôn ưu tiên gemini-3.1-flash-lite (ThinkingLevel.MINIMAL) để đạt tốc độ tra cứu < 1.5s, dự phòng ngay bằng gemini-4-hydrogen
+  // Luôn ưu tiên gemini-3.5-flash-lite (ThinkingLevel.MINIMAL) để đạt tốc độ tra cứu < 1.5s, dự phòng ngay bằng gemini-4-hydrogen
   const dictSequence = [DEDICATED_DICTIONARY_MODELS[0], DEDICATED_DICTIONARY_MODELS[1]];
 
   const execution = await executeWithDualKeyFailover(
@@ -576,10 +611,7 @@ export async function callGeminiDictionaryAlternating(
       let lastError: any = null;
       const triedModels = new Set<string>();
 
-      const healthyFirst = [
-        ...dictSequence.filter((d) => !isModelCoolingDown(keyInfo.id, d.model)),
-        ...dictSequence.filter((d) => isModelCoolingDown(keyInfo.id, d.model)),
-      ];
+      const healthyFirst = selectOrderedModels(keyInfo.id, dictSequence, (d) => d.model);
 
       for (const dictAI of healthyFirst) {
         if (triedModels.has(dictAI.model)) continue;
@@ -612,7 +644,7 @@ export async function callGeminiDictionaryAlternating(
         } catch (err: any) {
           lastError = err;
           markModelUnhealthy(keyInfo.id, dictAI.model, err);
-          console.warn(`[DICTIONARY AI] Model ${dictAI.model} (${dictAI.name}) gặp lỗi, thử tiếp:`, err?.message || err);
+          console.warn(`[DICTIONARY AI] ${dictAI.model}: ${summarizeGeminiErr(err)}`);
         }
       }
 
@@ -635,7 +667,7 @@ export async function callGeminiDictionaryAlternating(
 // Tạo ví dụ, làm giàu từ vựng, bổ sung nghĩa song ngữ Anh <-> Hàn
 // =========================================================================
 export const HIGH_QUOTA_VOCAB_MODELS = [
-  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
 ];
 
@@ -645,10 +677,7 @@ export async function callFastVocabUtilityGemini(options: any, contents: any, co
     'High-Quota Vocab Utility',
     async (ai, keyInfo) => {
       let lastError: any = null;
-      const healthyFirst = [
-        ...HIGH_QUOTA_VOCAB_MODELS.filter((m) => !isModelCoolingDown(keyInfo.id, m)),
-        ...HIGH_QUOTA_VOCAB_MODELS.filter((m) => isModelCoolingDown(keyInfo.id, m)),
-      ];
+      const healthyFirst = selectOrderedModels(keyInfo.id, HIGH_QUOTA_VOCAB_MODELS, (m) => m);
 
       for (const model of healthyFirst) {
         try {
@@ -668,7 +697,7 @@ export async function callFastVocabUtilityGemini(options: any, contents: any, co
         } catch (err: any) {
           lastError = err;
           markModelUnhealthy(keyInfo.id, model, err);
-          console.warn(`[VOCAB UTILITY AI] Model ${model} gặp lỗi, chuyển dự phòng:`, err?.message || err);
+          console.warn(`[VOCAB UTILITY AI] ${model}: ${summarizeGeminiErr(err)}`);
         }
       }
 
@@ -680,13 +709,12 @@ export async function callFastVocabUtilityGemini(options: any, contents: any, co
 }
 
 // =========================================================================
-// NHÓM 3B: TÁC VỤ HỌC THUẬT CHUYÊN SÂU (TẬN DỤNG QUOTA RIÊNG GEMINI 4 HYDROGEN FREE)
-// Tạo Đề thi thử Mock Test, Chấm Nhật ký, Hội thoại Nhập vai...
-// Dự phòng tức thì bằng gemini-3.1-flash-lite nếu 4-hydrogen bận 503/429
+// NHÓM 3B: TÁC VỤ HỌC THUẬT CHUYÊN SÂU
+// Ưu tiên gemini-3.5-flash-lite (hạn mức Free Tier lớn) và dự phòng bằng gemini-4-hydrogen
 // =========================================================================
 export const NON_TUTOR_MODELS = [
+  'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
 ];
 
 export async function callNonTutorGeminiWithRetry(options: any, contents: any, config?: any, timeoutMs = 45000) {
@@ -695,10 +723,7 @@ export async function callNonTutorGeminiWithRetry(options: any, contents: any, c
     'Academic Feature Call',
     async (ai, keyInfo) => {
       let lastError: any = null;
-      const healthyFirst = [
-        ...NON_TUTOR_MODELS.filter((m) => !isModelCoolingDown(keyInfo.id, m)),
-        ...NON_TUTOR_MODELS.filter((m) => isModelCoolingDown(keyInfo.id, m)),
-      ];
+      const healthyFirst = selectOrderedModels(keyInfo.id, NON_TUTOR_MODELS, (m) => m);
 
       for (const model of healthyFirst) {
         try {
@@ -718,7 +743,7 @@ export async function callNonTutorGeminiWithRetry(options: any, contents: any, c
         } catch (err: any) {
           lastError = err;
           markModelUnhealthy(keyInfo.id, model, err);
-          console.warn(`[GENERAL AI] Model ${model} gặp lỗi, chuyển dự phòng:`, err?.message || err);
+          console.warn(`[GENERAL AI] ${model}: ${summarizeGeminiErr(err)}`);
         }
       }
 
@@ -730,13 +755,13 @@ export async function callNonTutorGeminiWithRetry(options: any, contents: any, c
 }
 
 export const HIGH_ACCURACY_READING_MODELS = [
+  'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
 ];
 
 /**
  * Trình gọi AI chuyên biệt độ chính xác cao cho Đọc tài liệu (DOCX, PDF, Ảnh OCR, Sách giáo khoa):
- * Ưu tiên gemini-4-hydrogen (ThinkingLevel.MEDIUM) để đọc chuẩn từng ký tự Hangul/Hán tự/IPA/dấu tiếng Việt và bảng biểu nhiều cột.
+ * Ưu tiên gemini-3.5-flash-lite (highAccuracyMode: ThinkingLevel.LOW) để bền bỉ trên Free Tier, dự phòng bằng gemini-4-hydrogen (ThinkingLevel.MEDIUM).
  */
 export async function callHighAccuracyReadingGemini(options: any, contents: any, config?: any, timeoutMs = 75000) {
   const execution = await executeWithDualKeyFailover(
@@ -744,10 +769,7 @@ export async function callHighAccuracyReadingGemini(options: any, contents: any,
     'High-Accuracy Document Reading',
     async (ai, keyInfo) => {
       let lastError: any = null;
-      const healthyFirst = [
-        ...HIGH_ACCURACY_READING_MODELS.filter((m) => !isModelCoolingDown(keyInfo.id, m)),
-        ...HIGH_ACCURACY_READING_MODELS.filter((m) => isModelCoolingDown(keyInfo.id, m)),
-      ];
+      const healthyFirst = selectOrderedModels(keyInfo.id, HIGH_ACCURACY_READING_MODELS, (m) => m);
 
       for (const model of healthyFirst) {
         try {
@@ -767,7 +789,7 @@ export async function callHighAccuracyReadingGemini(options: any, contents: any,
         } catch (err: any) {
           lastError = err;
           markModelUnhealthy(keyInfo.id, model, err);
-          console.warn(`[READING AI] Model ${model} gặp lỗi, chuyển dự phòng:`, err?.message || err);
+          console.warn(`[READING AI] ${model}: ${summarizeGeminiErr(err)}`);
         }
       }
 
@@ -848,17 +870,17 @@ export function getKeysStatus(options?: { customApiKey?: string; customApiKey2?:
     systemArchitecture: {
       tutorGroup: {
         title: 'Nhóm 1: Gia sư AI (Chia tải 2:1 tối đa hạn mức Free)',
-        purpose: '2 lượt gemini-3.1-flash-lite : 1 lượt gemini-4-hydrogen, tự động chuyển dự phòng khi chạm 429/503.',
+        purpose: '2 lượt gemini-3.5-flash-lite : 1 lượt gemini-4-hydrogen, tự động chuyển dự phòng khi chạm 429/503.',
         models: DEDICATED_TUTOR_MODELS.map((m) => ({ id: m.id, name: m.name, model: m.model })),
       },
       dictionaryGroup: {
         title: 'Nhóm 2: Tra từ điển & Tiện ích từ vựng tần suất cao',
-        purpose: 'Tra từ điển AI, Tạo ví dụ, Bổ sung song ngữ Anh ⇄ Hàn. Chính: gemini-3.1-flash-lite (nhiều lượt Free nhất), dự phòng: gemini-4-hydrogen.',
+        purpose: 'Tra từ điển AI, Tạo ví dụ, Bổ sung song ngữ Anh ⇄ Hàn. Chính: gemini-3.5-flash-lite (nhiều lượt Free nhất), dự phòng: gemini-4-hydrogen.',
         models: DEDICATED_DICTIONARY_MODELS.map((m) => ({ id: m.id, name: m.name, model: m.model })),
       },
       generalGroup: {
         title: 'Nhóm 3: Đọc tài liệu & Tác vụ học thuật chuyên sâu',
-        purpose: 'OCR ảnh/DOCX/PDF, Bóc tách sách giáo khoa, Tạo Đề thi thử, Chấm nhật ký, Nhập vai. Chính: gemini-4-hydrogen (rổ quota Free riêng), dự phòng: gemini-3.1-flash-lite.',
+        purpose: 'OCR ảnh/DOCX/PDF, Bóc tách sách giáo khoa, Tạo Đề thi thử, Chấm nhật ký, Nhập vai. Chính: gemini-3.5-flash-lite, dự phòng: gemini-4-hydrogen.',
         models: HIGH_ACCURACY_READING_MODELS,
       },
     },
@@ -1020,12 +1042,13 @@ const inFlightDictionaryLookups = new Map<string, Promise<any>>();
 const MAX_SERVER_CACHE_SIZE = 1000;
 
 export async function handleDictionaryLookup(body: any, headers?: any, localVocabs?: any[]) {
-  const { query, language, mode, forceRefresh, customApiKey, customApiKey2 } = body;
-  if (!query || typeof query !== 'string' || !query.trim()) {
+  const { query, word, term, language, mode, forceRefresh, customApiKey, customApiKey2 } = body || {};
+  const rawQuery = typeof query === 'string' ? query : typeof word === 'string' ? word : typeof term === 'string' ? term : '';
+  if (!rawQuery.trim()) {
     throw new Error('Từ khóa tra cứu không được để trống');
   }
 
-  const qClean = query.trim();
+  const qClean = rawQuery.trim();
   const cacheKey = `${language}:${mode || 'auto'}:${qClean.toLowerCase()}`;
 
   // Kiểm tra bộ nhớ đệm máy chủ (0ms, 0 quota, bảo lưu tuyệt đối lượt tra)

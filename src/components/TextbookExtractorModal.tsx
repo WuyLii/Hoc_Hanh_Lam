@@ -117,11 +117,15 @@ export const TextbookExtractorModal: React.FC<TextbookExtractorModalProps> = ({ 
       });
 
       if (!response.ok) {
-        if (response.status === 405) {
-          throw new Error('Lỗi 405 (Method Not Allowed) trên Vercel. Hãy đảm bảo bạn đã cấu hình GEMINI_API_KEY trên Vercel Dashboard!');
+        if (response.status === 405 || response.status === 413) {
+          throw new Error(
+            response.status === 413
+              ? 'Tệp tải lên vượt quá dung lượng cho phép. Vui lòng chia nhỏ tệp hoặc dán trực tiếp nội dung văn bản.'
+              : 'Dịch vụ phân tích tài liệu hiện tạm gián đoạn. Vui lòng thử lại sau ít phút.'
+          );
         }
         const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || 'Lỗi khi kết nối tới máy chủ trích xuất AI.');
+        throw new Error(errData.error || 'Không thể kết nối tới dịch vụ phân tích tài liệu. Vui lòng thử lại.');
       }
 
       const data: TextbookExtractResult = await response.json();

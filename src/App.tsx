@@ -24,9 +24,6 @@ const StrokeGuideView = lazy(() =>
 const NumbersView = lazy(() =>
   import('./components/NumbersView').then((m) => ({ default: m.NumbersView }))
 );
-const DatabaseSettingsHub = lazy(() =>
-  import('./components/DatabaseSettingsHub').then((m) => ({ default: m.DatabaseSettingsHub }))
-);
 const OcrScannerModal = lazy(() =>
   import('./components/OcrScannerModal').then((m) => ({ default: m.OcrScannerModal }))
 );
@@ -118,7 +115,6 @@ const AppContent: React.FC = () => {
           {activeNav === 'aichat' && <AiChatboxView />}
           {activeNav === 'stroke' && <StrokeGuideView />}
           {activeNav === 'numbers' && <NumbersView />}
-          {activeNav === 'sheets' && <DatabaseSettingsHub />}
         </Suspense>
       </main>
 
@@ -131,11 +127,11 @@ const AppContent: React.FC = () => {
           <div className="flex items-baseline gap-2">
             <span className="font-serif font-black tracking-tight text-base">HỌC HÀNH LẮM</span>
             <span className="text-[10px] uppercase font-mono tracking-widest text-[#1A1A1A]/70">
-              — Phiên bản v3.0 / Đa ngôn ngữ (Anh • Hàn • Trung)
+              — Nền tảng học ngoại ngữ (Anh • Hàn • Trung)
             </span>
           </div>
           <div className="text-xs font-serif italic text-stone-700 text-center sm:text-right">
-            Hệ thống học tập thông minh với thuật toán ngắt quãng SRS SM-2 • Phát âm chuẩn quốc tế
+            Học từ vựng thông minh • Ôn luyện ngữ pháp • Phát âm chuẩn quốc tế
           </div>
         </div>
       </footer>

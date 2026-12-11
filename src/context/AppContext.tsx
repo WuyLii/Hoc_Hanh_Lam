@@ -555,7 +555,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         zh: 'HSK 1',
       },
       muc_tieu: {
-        en: 'Học từ vựng và kết nối Google Sheets',
+        en: 'Mở rộng từ vựng và giao tiếp tiếng Anh',
         ko: 'Học tiếng Hàn hiệu quả',
         zh: 'Học tiếng Trung thực chiến',
       },

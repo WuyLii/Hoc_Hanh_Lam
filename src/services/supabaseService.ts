@@ -46,6 +46,20 @@ const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export class SupabaseService {
   private static client: SupabaseClient | null = null;
+  private static authPausedUntil = 0;
+
+  private static isAuthError(err: any): boolean {
+    const status = Number(err?.status || err?.statusCode || 0);
+    const msg = String(err?.message || err || '').toLowerCase();
+    return (
+      status === 401 ||
+      status === 403 ||
+      msg.includes('invalid api key') ||
+      msg.includes('jwt') ||
+      msg.includes('unauthorized') ||
+      msg.includes('apikey')
+    );
+  }
 
   public static cleanKey(key: string): string {
     if (!key || typeof key !== 'string') return '';
@@ -659,6 +673,17 @@ export class SupabaseService {
     remaining: number;
     errors: string[];
   }> {
+    if (Date.now() < this.authPausedUntil) {
+      const count = await getSyncQueueCount();
+      return {
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        remaining: count,
+        errors: [],
+      };
+    }
+
     const client = this.getClient();
     if (!client) {
       const count = await getSyncQueueCount();
@@ -707,6 +732,10 @@ export class SupabaseService {
           item.lastError = error.message || String(error);
           await updateSyncTask(item);
           errors.push(`[${item.table}] ${error.message}`);
+          if (this.isAuthError(error)) {
+            this.authPausedUntil = Date.now() + 5 * 60 * 1000;
+            break;
+          }
         } else {
           succeeded++;
           await dequeueSyncTask(item.id);
@@ -717,6 +746,10 @@ export class SupabaseService {
         item.lastError = err?.message || String(err);
         await updateSyncTask(item);
         errors.push(`[${item.table}] ${err?.message || err}`);
+        if (this.isAuthError(err)) {
+          this.authPausedUntil = Date.now() + 5 * 60 * 1000;
+          break;
+        }
       }
     }
 

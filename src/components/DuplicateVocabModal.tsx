@@ -632,8 +632,8 @@ export const DuplicateVocabModal: React.FC<DuplicateVocabModalProps> = ({
               <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
               <span>
                 {confirmPending === 'all'
-                  ? `Xác nhận dọn dẹp tự động tất cả ${totalExcessItems} từ trùng lặp? Dữ liệu sẽ được dọn sạch khỏi Máy chủ và Supabase Cloud.`
-                  : `Xác nhận xóa vĩnh viễn ${selectedForDeletion.size} từ trùng lặp đã chọn khỏi Máy chủ và Supabase Cloud?`}
+                  ? `Xác nhận dọn dẹp tự động tất cả ${totalExcessItems} từ trùng lặp khỏi danh sách từ vựng?`
+                  : `Xác nhận xóa ${selectedForDeletion.size} từ trùng lặp đã chọn khỏi danh sách từ vựng?`}
               </span>
             </div>
             <div className="flex items-center gap-2 w-full sm:w-auto">

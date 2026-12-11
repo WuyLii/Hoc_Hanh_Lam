@@ -102,7 +102,7 @@ function loadMemoryStore(): CloudStore & { isCleared?: boolean } {
 
   const defaultUser = {
     user_id: 'user_1',
-    ten: 'Lê Quốc Huy',
+    ten: 'Học viên',
     avatar: '🎓',
     ngon_ngu_hoc: 'en',
     cap_do: {
@@ -111,11 +111,11 @@ function loadMemoryStore(): CloudStore & { isCleared?: boolean } {
       zh: 'HSK 1',
     },
     muc_tieu: {
-      en: 'Học từ vựng và kết nối Google Sheets',
+      en: 'Mở rộng từ vựng và giao tiếp tiếng Anh',
       ko: 'Học tiếng Hàn hiệu quả',
       zh: 'Học tiếng Trung thực chiến',
     },
-    total_points: 894,
+    total_points: 0,
   };
 
   const store: CloudStore & { isCleared?: boolean } = {
@@ -271,8 +271,17 @@ async function startServer() {
     next();
   });
 
-  // 0. Gemini API Keys & Architecture Status
-  app.get('/api/gemini/keys-status', (req, res) => {
+  const requireAdminAccess = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const adminToken = process.env.ADMIN_API_TOKEN;
+    const provided = String(req.headers['x-admin-token'] || '');
+    if (!adminToken || provided !== adminToken) {
+      return res.status(404).json({ error: 'Endpoint not found' });
+    }
+    next();
+  };
+
+  // 0. Gemini API Keys & Architecture Status (Admin-only)
+  app.get('/api/gemini/keys-status', requireAdminAccess, (req, res) => {
     try {
       const status = getKeysStatus({ headers: req.headers });
       res.json(status);
@@ -425,6 +434,10 @@ async function startServer() {
   // 7.5. Deep Academic Bilingual Dictionary Lookup (Anh-Việt, Hàn-Việt, Trung-Việt)
   app.post('/api/gemini/dictionary-lookup', async (req, res) => {
     try {
+      const q = req.body?.query ?? req.body?.word ?? req.body?.term;
+      if (!q || typeof q !== 'string' || !q.trim()) {
+        return res.status(400).json({ error: 'Từ khóa tra cứu không được để trống' });
+      }
       const result = await handleDictionaryLookup(req.body, req.headers, memoryStore.vocabulary);
       res.json(result);
     } catch (error: any) {
@@ -523,7 +536,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/sync/clear-all', (req, res) => {
+  app.post('/api/sync/clear-all', requireAdminAccess, (req, res) => {
     try {
       const senderId = (req.headers['x-client-id'] || req.body?.senderId) as string | undefined;
       memoryStore = {
@@ -1082,8 +1095,8 @@ async function startServer() {
     }
   });
 
-  // 12. External SQL & Supabase Integration (Schema DDL & Export)
-  app.get('/api/database/sql-schema', (req, res) => {
+  // 12. External SQL & Supabase Integration (Admin-only)
+  app.get('/api/database/sql-schema', requireAdminAccess, (req, res) => {
     const schemaSql = `-- ==========================================
 -- BẢNG TỪ VỰNG & NGỮ PHÁP (SUPABASE / POSTGRESQL)
 -- ==========================================
@@ -1141,7 +1154,7 @@ CREATE INDEX IF NOT EXISTS idx_grammar_lang ON grammar(ngon_ngu);
     res.send(schemaSql);
   });
 
-  app.post('/api/database/export-sql', (req, res) => {
+  app.post('/api/database/export-sql', requireAdminAccess, (req, res) => {
     try {
       const vocab = memoryStore.vocabulary || [];
       const grammar = memoryStore.grammar || [];

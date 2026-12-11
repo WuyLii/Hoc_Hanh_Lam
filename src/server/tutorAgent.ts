@@ -47,8 +47,8 @@ function checkTutorRateLimit(clientIp: string): { allowed: boolean; retryAfter?:
   return { allowed: true };
 }
 
-// Dọn dẹp rate map định kỳ để tránh rò rỉ bộ nhớ
-setInterval(() => {
+// Dọn dẹp rate map định kỳ để tránh rò rỉ bộ nhớ (unref để không giữ event loop trên Vercel Serverless)
+const rateCleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [key, bucket] of tutorRateMap.entries()) {
     if (now > bucket.resetAt) {
@@ -56,6 +56,9 @@ setInterval(() => {
     }
   }
 }, 5 * 60 * 1000);
+if (typeof (rateCleanupTimer as any)?.unref === 'function') {
+  (rateCleanupTimer as any).unref();
+}
 
 async function buildTutorPayload(body: TutorAgentRequestBody) {
   const {
@@ -69,7 +72,7 @@ async function buildTutorPayload(body: TutorAgentRequestBody) {
     appContext,
   } = body;
 
-  const currentLang = appContext?.currentLanguage || 'ko';
+  const currentLang = appContext?.currentLanguage || (body as any).language || 'ko';
   const langName =
     currentLang === 'en'
       ? 'Tiếng Anh (English)'
@@ -188,12 +191,15 @@ Nếu có từ vựng tiêu biểu đáng lưu, kèm cuối bài:
       }
     }
   } else {
-    contents = [
-      {
-        role: 'user',
-        parts: [{ text: 'Xin chào! Hãy đóng vai Gia sư AI đa nhiệm của tôi.' }],
-      },
-    ];
+    const fallbackText =
+      (typeof (body as any).message === 'string' && (body as any).message.trim()) ||
+      'Xin chào! Hãy giúp tôi học ngoại ngữ hôm nay.';
+    const parts: any[] = parsedAttachment ? [...parsedAttachment.inlineParts] : [];
+    const docTextBlock = parsedAttachment?.extractedText
+      ? `\n\n[NỘI DUNG TÀI LIỆU "${fileName || 'đính kèm'}" (${parsedAttachment.kind.toUpperCase()}):\n"""\n${parsedAttachment.extractedText.slice(0, 28000)}\n"""]\n`
+      : '';
+    parts.push({ text: `${fallbackText}${docTextBlock}` });
+    contents = [{ role: 'user', parts }];
   }
 
   const maxOutputTokens = parsedAttachment

@@ -1,11 +1,11 @@
 {
   "src/services/dictionaryService.ts": "85e33d8e54cef0a0304f07fc75a8ffe30a348f0d6fef4e1cee4d0cdc89b522ab",
   "src/components/DictionaryView.tsx": "99bd8495831d79cc85a06ec9eb0af8212b46f8f2208d8937417cece0c5616df6",
-  "src/components/OcrScannerModal.tsx": "b9de49ea4dc3d5adbf717076349c5c1afd3d7fc1508be8dfa57b345d1c166a41",
-  "src/components/TextbookExtractorModal.tsx": "a8a8682180d37f36e8cc5cb5ed1b8d282f2eb0696415f8acbb150f570db98d20",
+  "src/components/OcrScannerModal.tsx": "0f8d05cafac3bf4868df7d1732e74115ac37f604ee278579dcb568510e317144",
+  "src/components/TextbookExtractorModal.tsx": "1fe78929e35604819653bee0f3a1dc9b3d90fea5466858bf4cde1e027af45205",
   "src/components/VocabularyManager.tsx": "b503eff9bd90c26804e6f554a287ac96ad21bc84b57571513576d185e4e537e7",
   "src/components/MockTestView.tsx": "47d64cbe0319f34e4fec934632585f4e6f9243e78cd9f7e203631c7046009c66",
-  "src/components/Navbar.tsx": "f25848792352315400f543327100775ef98fde39f683cdc58119706f055b8932",
+  "src/components/Navbar.tsx": "9686575571221af8ed46df90e1866a5e65beceb6ac4105f613b9efda83bb4667",
   "src/components/Dashboard.tsx": "3215df2c37970824007ce302d737596e489b359bc987f0b2062f67bdbe450ed3",
   "src/components/ProficiencyLevelView.tsx": "ea430f995e0e39f32026cd36fc05c8e394ea1bbdb9205eb5bbfa2803532efda2",
   "src/components/games/GameReviewHub.tsx": "297ae2f8af9e753a354da28dc5c2c49655cbe3016138f7830d79e754b088f84d",
@@ -24,8 +24,8 @@
   "src/components/DatabaseSettingsHub.tsx": "82ad35ca2d67f7bc8613988ff1e03f968ff96e5ed235a35b5e15f974e7fb47b3",
   "src/services/srsEngine.ts": "c2574c0becfd3b20fb908648bc19beff0ca060a2472dc1527d285e49e97ae94e",
   "src/utils/lessonFilter.ts": "ef7de98615c8c4710fc482e3b45e2233021496fc0ce5ca930600aa3edf6cc39c",
-  "src/services/supabaseService.ts": "402ee1cc5fe43081367a18ab663cc3213aaebad1ff19ad306bf5af9a5befd92f",
+  "src/services/supabaseService.ts": "b4d2c886cce18944cedc552d9739840ae542631fb8b7beab846f5d950293edec",
   "src/server/sheetsHelper.ts": "d61c0651afaaee8684ada036734587dfc5962442d143f4c309d840e87cb8b564",
-  "src/components/GeminiDualKeySettings.tsx": "50fd8649545abe6b9846d686475d0ef98df1abaf955ae4b9fbb3e7af0aac7fab",
-  "src/server/geminiHandlers.ts": "5768bb5bc1ad2ff1bfaf0eed68b57bf5e025f39e2013d18f3f628a66c66b48c2"
+  "src/components/GeminiDualKeySettings.tsx": "05944c084bf9f9abbb75eca049b06c3da682184b127b20e8123edb79c8e79911",
+  "src/server/geminiHandlers.ts": "67b397e125875f35511d49a6d3ec08ea90ff38d3e90dbe214b23b1c1d58e432f"
 }
