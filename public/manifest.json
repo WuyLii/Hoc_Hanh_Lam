@@ -3,14 +3,8 @@
   "name": "Học Hành Lắm - Nền tảng Học Ngoại Ngữ Thông Minh",
   "icons": [
     {
-      "src": "/favicon.svg",
-      "type": "image/svg+xml",
-      "sizes": "any",
-      "purpose": "any"
-    },
-    {
-      "src": "/src/assets/images/app_logo_icon_1787903686363.jpg",
-      "type": "image/jpeg",
+      "src": "/assets/aistudio/image_6053c4a3.png",
+      "type": "image/png",
       "sizes": "512x512",
       "purpose": "any maskable"
     }
