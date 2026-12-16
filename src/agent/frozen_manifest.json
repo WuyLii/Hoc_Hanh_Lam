@@ -1,5 +1,5 @@
 {
-  "src/services/dictionaryService.ts": "85e33d8e54cef0a0304f07fc75a8ffe30a348f0d6fef4e1cee4d0cdc89b522ab",
+  "src/services/dictionaryService.ts": "8b8d2987c89f8be36ff12e9f4d74a2d5bdb61fe1fc32dfbc3904f639f204817a",
   "src/components/DictionaryView.tsx": "99bd8495831d79cc85a06ec9eb0af8212b46f8f2208d8937417cece0c5616df6",
   "src/components/OcrScannerModal.tsx": "0f8d05cafac3bf4868df7d1732e74115ac37f604ee278579dcb568510e317144",
   "src/components/TextbookExtractorModal.tsx": "1fe78929e35604819653bee0f3a1dc9b3d90fea5466858bf4cde1e027af45205",
@@ -27,5 +27,5 @@
   "src/services/supabaseService.ts": "b4d2c886cce18944cedc552d9739840ae542631fb8b7beab846f5d950293edec",
   "src/server/sheetsHelper.ts": "d61c0651afaaee8684ada036734587dfc5962442d143f4c309d840e87cb8b564",
   "src/components/GeminiDualKeySettings.tsx": "05944c084bf9f9abbb75eca049b06c3da682184b127b20e8123edb79c8e79911",
-  "src/server/geminiHandlers.ts": "67b397e125875f35511d49a6d3ec08ea90ff38d3e90dbe214b23b1c1d58e432f"
+  "src/server/geminiHandlers.ts": "965a83e71602ebf0d61e70b22e047b406a69b082c57f6a471ac5fd2eb06a5155"
 }

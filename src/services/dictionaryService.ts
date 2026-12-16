@@ -87,7 +87,13 @@ export async function lookupDictionaryApi(
 
         if (!response.ok) {
           const errorData = await response.json().catch(() => ({}));
-          const msg = errorData.error || `Lỗi kết nối từ điển (${response.status})`;
+          const fallbackMsg =
+            response.status === 503 || response.status === 504 || response.status === 502
+              ? 'Hệ thống tra từ điển đang bận hoặc khởi động lại. Vui lòng thử lại sau ít giây!'
+              : response.status >= 500
+              ? 'Máy chủ từ điển đang gặp sự cố tạm thời. Vui lòng thử lại sau ít giây!'
+              : `Không thể tra cứu từ điển (${response.status})`;
+          const msg = errorData.error || fallbackMsg;
           const err: any = new Error(msg);
           err.status = response.status;
           throw err;

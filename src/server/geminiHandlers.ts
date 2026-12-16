@@ -1042,7 +1042,8 @@ const inFlightDictionaryLookups = new Map<string, Promise<any>>();
 const MAX_SERVER_CACHE_SIZE = 1000;
 
 export async function handleDictionaryLookup(body: any, headers?: any, localVocabs?: any[]) {
-  const { query, word, term, language, mode, forceRefresh, customApiKey, customApiKey2 } = body || {};
+  const { query, word, term, language: rawLanguage, mode, forceRefresh, customApiKey, customApiKey2 } = body || {};
+  const language = rawLanguage === 'en' || rawLanguage === 'ko' || rawLanguage === 'zh' ? rawLanguage : 'ko';
   const rawQuery = typeof query === 'string' ? query : typeof word === 'string' ? word : typeof term === 'string' ? term : '';
   if (!rawQuery.trim()) {
     throw new Error('Từ khóa tra cứu không được để trống');
@@ -1180,12 +1181,15 @@ export async function handleDictionaryLookup(body: any, headers?: any, localVoca
       throw aiErr;
     }
 
-    const parsed = safeParseJSON(resultObj.res.text || '{}');
+    const rawParsed = safeParseJSON(resultObj.res.text || '{}');
+    const parsed = rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed) ? rawParsed : {};
+    const normalizedWord = typeof parsed.word === 'string' ? parsed.word : '';
     const finalResult = {
       ...parsed,
+      word: normalizedWord,
       query: qClean,
       language,
-      found: Boolean(parsed.word || parsed.primaryMeaning),
+      found: Boolean(normalizedWord || parsed.primaryMeaning),
       aiModel: resultObj.aiInfo.name,
       aiModelId: resultObj.aiInfo.id,
       aiModelKey: resultObj.aiInfo.model,
@@ -1201,8 +1205,8 @@ export async function handleDictionaryLookup(body: any, headers?: any, localVoca
         if (firstKey) serverDictionaryCache.delete(firstKey);
       }
       serverDictionaryCache.set(cacheKey, finalResult);
-      if (finalResult.word) {
-        const wordKey = `${language}:${mode || 'auto'}:${finalResult.word.toLowerCase()}`;
+      if (normalizedWord.trim()) {
+        const wordKey = `${language}:${mode || 'auto'}:${normalizedWord.trim().toLowerCase()}`;
         serverDictionaryCache.set(wordKey, finalResult);
       }
     }

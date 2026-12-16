@@ -280,6 +280,15 @@ async function startServer() {
     next();
   };
 
+  // Lightweight health check (no secrets exposed)
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      aiReady: Boolean(process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY_1 || process.env.GEMINI_API_KEY_2),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   // 0. Gemini API Keys & Architecture Status (Admin-only)
   app.get('/api/gemini/keys-status', requireAdminAccess, (req, res) => {
     try {
@@ -1195,6 +1204,19 @@ ON CONFLICT (grammar_id) DO UPDATE SET cau_truc = EXCLUDED.cau_truc, giai_thich 
   // Fallback for any other unmatched /api/* routes to prevent returning HTML
   app.use('/api/*', (req, res) => {
     res.status(404).json({ error: 'Endpoint not found' });
+  });
+
+  // Global JSON error fallback for API routes (e.g. malformed JSON or oversized payload)
+  app.use('/api', (err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('Unhandled API error in server.ts:', err);
+    const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+    res.status(status).json({
+      error: status === 413
+        ? 'Dữ liệu gửi lên vượt quá dung lượng cho phép.'
+        : status === 400
+        ? 'Dữ liệu gửi lên không hợp lệ.'
+        : 'Hệ thống máy chủ tạm thời gặp sự cố. Vui lòng thử lại sau ít giây!',
+    });
   });
 
   // Vite middleware setup for development / static for production

@@ -10,12 +10,12 @@ import {
   handleFillMissingBilingual,
   handleDictionaryLookup,
   getKeysStatus,
-} from '../src/server/geminiHandlers.ts';
-import { fetchPublicSpreadsheet } from '../src/server/sheetsHelper.ts';
-import { cleanDeduplicateVocab, cleanDeduplicateGrammar } from '../src/utils/deduplicate.ts';
-import { matchVocabulary } from '../src/utils/searchHelper.ts';
-import { INITIAL_VOCABULARY, INITIAL_GRAMMAR } from '../src/data/seedData.ts';
-import { handleTutorAgent, handleTutorAgentStream } from '../src/server/tutorAgent.ts';
+} from './geminiHandlers.ts';
+import { fetchPublicSpreadsheet } from './sheetsHelper.ts';
+import { cleanDeduplicateVocab, cleanDeduplicateGrammar } from '../utils/deduplicate.ts';
+import { matchVocabulary } from '../utils/searchHelper.ts';
+import { INITIAL_VOCABULARY, INITIAL_GRAMMAR } from '../data/seedData.ts';
+import { handleTutorAgent, handleTutorAgentStream } from './tutorAgent.ts';
 
 const app = express();
 app.use(express.json({ limit: '50mb' }));
@@ -65,7 +65,7 @@ function sanitizeUserProfile(raw: any): any {
 const createRateLimiter = (maxRequests: number, windowMs: number) => {
   const buckets = new Map<string, { count: number; resetAt: number }>();
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (req.method === 'GET' && req.path === '/keys-status') {
+    if (req.method === 'GET' && (req.path === '/keys-status' || req.path === '/health')) {
       return next();
     }
     const now = Date.now();
@@ -156,6 +156,15 @@ const requireAdminAccess = (req: express.Request, res: express.Response, next: e
   }
   next();
 };
+
+// Lightweight health check (no secrets exposed)
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    aiReady: Boolean(process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY_1 || process.env.GEMINI_API_KEY_2),
+    timestamp: new Date().toISOString(),
+  });
+});
 
 // 0. Gemini API Keys & Architecture Status (Admin-only)
 app.get('/api/gemini/keys-status', requireAdminAccess, (req, res) => {
@@ -260,7 +269,7 @@ app.post('/api/sync/clear-all', requireAdminAccess, (req, res) => {
 
 app.post('/api/sync/delete-words', (req, res) => {
   try {
-    const { wordIds } = req.body;
+    const { wordIds } = req.body || {};
     if (Array.isArray(wordIds) && wordIds.length > 0) {
       const idSet = new Set(wordIds);
       if (Array.isArray(memoryStore.vocabulary)) {
@@ -277,7 +286,7 @@ app.post('/api/sync/delete-words', (req, res) => {
 
 app.post('/api/sync/delete-grammar', (req, res) => {
   try {
-    const { grammarIds } = req.body;
+    const { grammarIds } = req.body || {};
     if (Array.isArray(grammarIds) && grammarIds.length > 0) {
       const idSet = new Set(grammarIds);
       if (Array.isArray(memoryStore.grammar)) {
@@ -590,7 +599,7 @@ app.post('/api/vocabulary', (req, res) => {
 
 app.post('/api/vocabulary/batch-add', (req, res) => {
   try {
-    const { items } = req.body;
+    const { items } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) {
       return res.json({ success: true, count: 0 });
     }
@@ -823,9 +832,21 @@ app.post('/api/database/export-sql', requireAdminAccess, (_req, res) => {
   }
 });
 
-app.all('/api/*', (req, res) => {
+app.all('/api/*', (_req, res) => {
   res.status(404).json({ error: 'Endpoint not found' });
 });
 
-export default app;
+// Global JSON error fallback (prevents Express HTML 500 responses on bad payloads or unexpected exceptions)
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('Unhandled API error in Vercel handler:', err);
+  const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+  res.status(status).json({
+    error: status === 413
+      ? 'Dữ liệu gửi lên vượt quá dung lượng cho phép.'
+      : status === 400
+      ? 'Dữ liệu gửi lên không hợp lệ.'
+      : 'Hệ thống máy chủ tạm thời gặp sự cố. Vui lòng thử lại sau ít giây!',
+  });
+});
 
+export default app;
