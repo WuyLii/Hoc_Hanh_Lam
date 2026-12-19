@@ -3,7 +3,13 @@
   "name": "Học Hành Lắm - Nền tảng Học Ngoại Ngữ Thông Minh",
   "icons": [
     {
-      "src": "/assets/aistudio/image_6053c4a3.png",
+      "src": "/assets/wldt-logo-256.png",
+      "type": "image/png",
+      "sizes": "256x256",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/wldt-logo.png",
       "type": "image/png",
       "sizes": "512x512",
       "purpose": "any maskable"
